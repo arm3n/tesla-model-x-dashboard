@@ -1,12 +1,12 @@
-import { resolve } from "path";
-import { getFilteredListings, getAllListings, excludeVin, unexcludeVin, getExcludedVins, setHw4Override, setUrlOverride, removeUrlOverride, getUrlOverrides, favoriteVin, unfavoriteVin, getFavorites, getScraperLogs, insertScraperLog, updateListingFields, removeListingOverrides, getListingOverrides, purgeNonPlaid } from "./db.ts";
+import { resolve, sep } from "path";
+import { getFilteredListings, getAllListings, excludeVin, unexcludeVin, getExcludedVins, setHw4Override, setUrlOverride, removeUrlOverride, getUrlOverrides, favoriteVin, unfavoriteVin, getFavorites, getScraperLogs, insertScraperLog, updateListingFields, removeListingOverrides, getListingOverrides, purgeNonPlaid, getLatestRefreshLogBySource, getStaleCount } from "./db.ts";
 import { refresh, refreshVins } from "../scripts/refresh.ts";
 import type { ScraperStatus } from "../scripts/refresh.ts";
 import { runEnrichment, runEnrichmentForVins } from "./scraper/enrich.ts";
 
 const PUBLIC_DIR = resolve(import.meta.dir, "../public");
 
-/** Enrichment result as the server reads it. `details` is missing on the no-key path; `skipped` arrives in 1C. */
+/** Enrichment result as the server reads it. A no-key run returns `skipped: true` (older runners: no `details`). */
 export interface EnrichOutcome {
   candidates: number;
   searched: number;
@@ -21,6 +21,57 @@ export interface FetchHandlerDeps {
   refreshVins: typeof refreshVins;
   runEnrichment: (onProgress?: (msg: string) => void) => Promise<EnrichOutcome>;
   runEnrichmentForVins: (vins: string[], onProgress?: (msg: string) => void) => Promise<EnrichOutcome>;
+}
+
+/** True only for absolute http(s) URLs. */
+export function isHttpUrl(v: unknown): boolean {
+  if (typeof v !== "string" || v.trim() === "") return false;
+  try {
+    const u = new URL(v.trim());
+    return u.protocol === "http:" || u.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+/** Parse a JSON request body that must be an object. Returns null for malformed or non-object bodies. */
+async function readObject(req: Request): Promise<Record<string, any> | null> {
+  try {
+    const v = JSON.parse(await req.text());
+    return v && typeof v === "object" && !Array.isArray(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+const badJson = () => Response.json({ error: "request body must be a JSON object" }, { status: 400 });
+const isVin = (v: unknown): v is string => typeof v === "string" && v.trim().length > 0;
+
+const DEFAULT_LOG_LIMIT = 100;
+const MAX_LOG_LIMIT = 1000;
+/** ?limit: a positive integer (capped), otherwise the default. */
+export function parseLimit(raw: string | null): number {
+  if (raw == null || !/^\d+$/.test(raw)) return DEFAULT_LOG_LIMIT;
+  const n = parseInt(raw, 10);
+  return n > 0 ? Math.min(n, MAX_LOG_LIMIT) : DEFAULT_LOG_LIMIT;
+}
+
+const NUMERIC_FIELDS = new Set(["price", "mileage", "year"]);
+const NULLABLE_NUMERIC = new Set(["seatCount"]);
+
+/** Check one edited listing field. Returns an error message, or null when the value is acceptable. */
+function checkField(k: string, v: unknown): string | null {
+  if (NUMERIC_FIELDS.has(k)) {
+    return typeof v === "number" && Number.isFinite(v) && v >= 0 ? null : `${k} must be a number >= 0`;
+  }
+  if (NULLABLE_NUMERIC.has(k)) {
+    return v === null || (typeof v === "number" && Number.isInteger(v) && v > 0) ? null : `${k} must be a positive integer or null`;
+  }
+  if (k === "imageUrl") {
+    return v === null || v === "" || isHttpUrl(v) ? null : "imageUrl must be an http(s) URL, or empty to clear";
+  }
+  // Text fields: null or "" clears (titleStatus to NULL, the rest to "")
+  return v === null || typeof v === "string" ? null : `${k} must be text or null`;
 }
 
 function isSkipped(result: EnrichOutcome): boolean {
@@ -161,6 +212,7 @@ export function createFetchHandler(deps: FetchHandlerDeps): (req: Request) => Pr
       return Response.json({
         listings: enrichedListings,
         count: enrichedListings.length,
+        staleCount: showAll ? undefined : getStaleCount(),
         timestamp: new Date().toISOString(),
       });
     }
@@ -203,8 +255,9 @@ export function createFetchHandler(deps: FetchHandlerDeps): (req: Request) => Pr
 
     // Exclude a VIN
     if (url.pathname === "/api/exclude" && req.method === "POST") {
-      const body = await req.json() as { vin?: string; reason?: string };
-      if (!body.vin) {
+      const body = await readObject(req) as { vin?: string; reason?: string } | null;
+      if (!body) return badJson();
+      if (!isVin(body.vin)) {
         return Response.json({ error: "vin required" }, { status: 400 });
       }
       excludeVin(body.vin, body.reason ?? "");
@@ -213,8 +266,9 @@ export function createFetchHandler(deps: FetchHandlerDeps): (req: Request) => Pr
 
     // Unexclude a VIN
     if (url.pathname === "/api/exclude" && req.method === "DELETE") {
-      const body = await req.json() as { vin?: string };
-      if (!body.vin) {
+      const body = await readObject(req) as { vin?: string } | null;
+      if (!body) return badJson();
+      if (!isVin(body.vin)) {
         return Response.json({ error: "vin required" }, { status: 400 });
       }
       unexcludeVin(body.vin);
@@ -228,7 +282,8 @@ export function createFetchHandler(deps: FetchHandlerDeps): (req: Request) => Pr
 
     // Toggle HW4 status
     if (url.pathname === "/api/hw4" && req.method === "POST") {
-      const body = await req.json() as { vin?: string; hw4Status?: string };
+      const body = await readObject(req) as { vin?: string; hw4Status?: string } | null;
+      if (!body) return badJson();
       if (!body.vin || !body.hw4Status) {
         return Response.json({ error: "vin and hw4Status required" }, { status: 400 });
       }
@@ -242,22 +297,32 @@ export function createFetchHandler(deps: FetchHandlerDeps): (req: Request) => Pr
 
     // Set URL override
     if (url.pathname === "/api/url-override" && req.method === "POST") {
-      const body = await req.json() as { vin?: string; url?: string };
-      if (!body.vin || !body.url) {
+      const body = await readObject(req) as { vin?: string; url?: string } | null;
+      if (!body) return badJson();
+      if (!isVin(body.vin) || typeof body.url !== "string" || !body.url.trim()) {
         return Response.json({ error: "vin and url required" }, { status: 400 });
       }
-      setUrlOverride(body.vin, body.url);
+      if (!isHttpUrl(body.url)) {
+        return Response.json({ error: "url must start with http:// or https://" }, { status: 400 });
+      }
+      setUrlOverride(body.vin, body.url.trim());
       return Response.json({ success: true, vin: body.vin, url: body.url });
     }
 
     // Remove URL override
     if (url.pathname === "/api/url-override" && req.method === "DELETE") {
-      const body = await req.json() as { vin?: string };
-      if (!body.vin) {
+      const body = await readObject(req) as { vin?: string } | null;
+      if (!body) return badJson();
+      if (!isVin(body.vin)) {
         return Response.json({ error: "vin required" }, { status: 400 });
       }
-      removeUrlOverride(body.vin);
-      return Response.json({ success: true, vin: body.vin });
+      const r = removeUrlOverride(body.vin);
+      return Response.json({
+        success: true, vin: body.vin, ...r,
+        message: !r.removed ? "No URL override for this VIN"
+          : r.restored ? "Original URL restored"
+          : "Override removed. The original URL was not stored; the link updates on the next refresh.",
+      });
     }
 
     // List URL overrides
@@ -267,8 +332,9 @@ export function createFetchHandler(deps: FetchHandlerDeps): (req: Request) => Pr
 
     // Favorite a VIN
     if (url.pathname === "/api/favorite" && req.method === "POST") {
-      const body = await req.json() as { vin?: string; note?: string };
-      if (!body.vin) {
+      const body = await readObject(req) as { vin?: string; note?: string } | null;
+      if (!body) return badJson();
+      if (!isVin(body.vin)) {
         return Response.json({ error: "vin required" }, { status: 400 });
       }
       favoriteVin(body.vin, body.note ?? "");
@@ -277,8 +343,9 @@ export function createFetchHandler(deps: FetchHandlerDeps): (req: Request) => Pr
 
     // Unfavorite a VIN
     if (url.pathname === "/api/favorite" && req.method === "DELETE") {
-      const body = await req.json() as { vin?: string };
-      if (!body.vin) {
+      const body = await readObject(req) as { vin?: string } | null;
+      if (!body) return badJson();
+      if (!isVin(body.vin)) {
         return Response.json({ error: "vin required" }, { status: 400 });
       }
       unfavoriteVin(body.vin);
@@ -303,24 +370,12 @@ export function createFetchHandler(deps: FetchHandlerDeps): (req: Request) => Pr
         "Autotrader": "autotrader", "eBay Motors": "ebay", "Edmunds": "edmunds",
       };
 
-      // Get latest full refresh from scraper logs (the one with the most sources)
-      const logs = getScraperLogs(100);
-      const byRefresh = new Map<string, typeof logs>();
-      for (const l of logs) {
-        if (!byRefresh.has(l.refreshId)) byRefresh.set(l.refreshId, []);
-        byRefresh.get(l.refreshId)!.push(l);
-      }
-      // Find the most recent refresh with 5+ sources (full or near-full refresh)
+      // Each source's latest full-refresh log
       const rawBySrc: Record<string, number> = {};
-      for (const s of ALL_SOURCES) rawBySrc[s] = 0;
-      for (const [, entries] of byRefresh) {
-        if (entries.length >= 5) {
-          for (const e of entries) {
-            const key = DISPLAY_TO_KEY[e.source] ?? e.source.toLowerCase();
-            if (ALL_SOURCES.includes(key)) rawBySrc[key] = e.rawCount;
-          }
-          break;
-        }
+      for (const src of ALL_SOURCES) rawBySrc[src] = 0;
+      for (const e of getLatestRefreshLogBySource()) {
+        const key = DISPLAY_TO_KEY[e.source] ?? e.source.toLowerCase();
+        if (ALL_SOURCES.includes(key)) rawBySrc[key] = e.rawCount;
       }
 
       // DB source attribution (which source "owns" each VIN)
@@ -335,14 +390,18 @@ export function createFetchHandler(deps: FetchHandlerDeps): (req: Request) => Pr
 
     // Edit listing fields
     if (url.pathname === "/api/listing" && req.method === "PATCH") {
-      const body = await req.json() as { vin?: string; fields?: Record<string, any> };
-      if (!body.vin || !body.fields || Object.keys(body.fields).length === 0) {
+      const body = await readObject(req) as { vin?: string; fields?: Record<string, any> } | null;
+      if (!body) return badJson();
+      if (!isVin(body.vin) || !body.fields || typeof body.fields !== "object" || Array.isArray(body.fields) || Object.keys(body.fields).length === 0) {
         return Response.json({ error: "vin and fields required" }, { status: 400 });
       }
       const allowed = new Set(['price', 'mileage', 'year', 'trim', 'exteriorColor', 'interiorColor', 'seatCount', 'dealerName', 'dealerLocation', 'titleStatus', 'accidentHistory', 'imageUrl']);
       const clean: Record<string, any> = {};
       for (const [k, v] of Object.entries(body.fields)) {
-        if (allowed.has(k)) clean[k] = v;
+        if (!allowed.has(k)) continue;
+        const problem = checkField(k, v);
+        if (problem) return Response.json({ error: problem }, { status: 400 });
+        clean[k] = typeof v === "string" ? v.trim() : v;
       }
       if (Object.keys(clean).length === 0) {
         return Response.json({ error: "no valid fields provided" }, { status: 400 });
@@ -353,12 +412,18 @@ export function createFetchHandler(deps: FetchHandlerDeps): (req: Request) => Pr
 
     // Remove all listing overrides for a VIN
     if (url.pathname === "/api/listing-overrides" && req.method === "DELETE") {
-      const body = await req.json() as { vin?: string };
-      if (!body.vin) {
+      const body = await readObject(req) as { vin?: string } | null;
+      if (!body) return badJson();
+      if (!isVin(body.vin)) {
         return Response.json({ error: "vin required" }, { status: 400 });
       }
-      removeListingOverrides(body.vin);
-      return Response.json({ success: true, vin: body.vin });
+      const r = removeListingOverrides(body.vin);
+      return Response.json({
+        success: true, vin: body.vin, ...r,
+        message: !r.removed ? "No edits for this VIN"
+          : r.originalStored ? `Restored ${r.restored.length} field(s)`
+          : "Edits removed. The original values were not stored; they update on the next refresh.",
+      });
     }
 
     // List all listing overrides
@@ -367,7 +432,7 @@ export function createFetchHandler(deps: FetchHandlerDeps): (req: Request) => Pr
     }
 
     if (url.pathname === "/api/scraper-logs") {
-      const limit = parseInt(url.searchParams.get("limit") ?? "100", 10);
+      const limit = parseLimit(url.searchParams.get("limit"));
       return Response.json({ logs: getScraperLogs(limit) });
     }
 
@@ -387,8 +452,9 @@ export function createFetchHandler(deps: FetchHandlerDeps): (req: Request) => Pr
       if (refreshInProgress) {
         return Response.json({ error: "Refresh in progress, try after it completes" }, { status: 409 });
       }
-      const body = await req.json() as { vins?: string[] };
-      if (!body.vins || !Array.isArray(body.vins) || body.vins.length === 0) {
+      const body = await readObject(req) as { vins?: string[] } | null;
+      if (!body) return badJson();
+      if (!Array.isArray(body.vins) || body.vins.length === 0 || !body.vins.every(isVin)) {
         return Response.json({ error: "vins array required" }, { status: 400 });
       }
       const vinList = body.vins;
@@ -408,21 +474,20 @@ export function createFetchHandler(deps: FetchHandlerDeps): (req: Request) => Pr
 
       let sources: string[] | undefined;
       let vins: { vin: string; year: number; source: string }[] | undefined;
-      try {
-        const text = await req.text();
-        if (text) {
-          const body = JSON.parse(text) as {
-            sources?: string[];
-            vins?: { vin: string; year: number; source: string }[];
-          };
-          if (Array.isArray(body.vins) && body.vins.length > 0) {
-            vins = body.vins;
-          } else if (Array.isArray(body.sources) && body.sources.length > 0) {
-            sources = body.sources;
-          }
+      // An empty body means "refresh everything"; anything else must be a JSON object
+      const text = await req.text();
+      if (text.trim()) {
+        let body: any;
+        try { body = JSON.parse(text); } catch { return badJson(); }
+        if (!body || typeof body !== "object" || Array.isArray(body)) return badJson();
+        if (Array.isArray(body.vins) && body.vins.length > 0) {
+          const ok = body.vins.every((v: any) => v && isVin(v.vin) && typeof v.source === "string");
+          if (!ok) return Response.json({ error: "each vin needs vin and source" }, { status: 400 });
+          vins = body.vins;
+        } else if (Array.isArray(body.sources) && body.sources.length > 0) {
+          if (!body.sources.every((x: unknown) => typeof x === "string")) return Response.json({ error: "sources must be text" }, { status: 400 });
+          sources = body.sources;
         }
-      } catch (err) {
-        console.error("[refresh] Failed to parse request body:", err);
       }
 
       beginJob();
@@ -467,7 +532,12 @@ export function createFetchHandler(deps: FetchHandlerDeps): (req: Request) => Pr
 
     // Static files
     let filePath = url.pathname === "/" ? "/index.html" : url.pathname;
-    const file = Bun.file(resolve(PUBLIC_DIR, `.${filePath}`));
+    try { filePath = decodeURIComponent(filePath); } catch { return new Response("Not Found", { status: 404 }); }
+    const full = resolve(PUBLIC_DIR, `.${filePath}`);
+    if (full !== PUBLIC_DIR && !full.startsWith(PUBLIC_DIR + sep)) {
+      return new Response("Not Found", { status: 404 });
+    }
+    const file = Bun.file(full);
 
     if (await file.exists()) {
       return new Response(file);
@@ -483,9 +553,11 @@ if (import.meta.main) {
   if (purged > 0) console.log(`[startup] Purged ${purged} non-Plaid listings from DB`);
 
   const PORT = parseInt(process.env.PORT || "3000", 10);
+  const HOST = process.env.HOST || "127.0.0.1"; // local only unless HOST says otherwise
   Bun.serve({
+    hostname: HOST,
     port: PORT,
     fetch: createFetchHandler({ refresh, refreshVins, runEnrichment, runEnrichmentForVins }),
   });
-  console.log(`Dashboard running at http://localhost:${PORT}`);
+  console.log(`Dashboard running at http://${HOST}:${PORT}`);
 }

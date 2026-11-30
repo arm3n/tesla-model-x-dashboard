@@ -183,6 +183,11 @@ export function getDb(): Database {
     _db.exec(`ALTER TABLE enrichment_cache ADD COLUMN imageUrl TEXT`);
   } catch {}
 
+  // Overrides: remember originals so a reset restores exactly what was there
+  try { _db.exec("ALTER TABLE url_overrides ADD COLUMN original_url TEXT"); } catch {}
+  try { _db.exec("ALTER TABLE listing_overrides ADD COLUMN imageUrl TEXT"); } catch {}
+  try { _db.exec("ALTER TABLE listing_overrides ADD COLUMN original TEXT"); } catch {}
+  try { _db.exec("ALTER TABLE listing_overrides ADD COLUMN fields_set TEXT"); } catch {}
   // One-time steps, recorded so they never run twice
   _db.exec(`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
   const purgeKey = "enrichment_cache_purged_exact_vin_v1";
@@ -548,29 +553,50 @@ export function getHw4Overrides(): Map<string, string> {
 
 // --- URL overrides ---
 
+/**
+ * Set a URL override. The listing's URL before the first override is kept in
+ * original_url; later edits keep that first value.
+ */
 export function setUrlOverride(vin: string, url: string): void {
   const db = getDb();
-  db.prepare(
-    `INSERT OR REPLACE INTO url_overrides (vin, url, updatedAt)
-     VALUES ($vin, $url, $updatedAt)`
-  ).run({ $vin: vin, $url: url, $updatedAt: new Date().toISOString() });
-  // Apply immediately to the listings table
-  db.prepare("UPDATE listings SET url = $url WHERE vin = $vin")
-    .run({ $url: url, $vin: vin });
+  db.transaction(() => {
+    const existing = db.prepare("SELECT original_url FROM url_overrides WHERE vin = ?").get(vin) as { original_url: string | null } | null;
+    const original = existing
+      ? existing.original_url
+      : ((db.prepare("SELECT url FROM listings WHERE vin = ?").get(vin) as { url: string } | null)?.url ?? null);
+    db.prepare(
+      `INSERT OR REPLACE INTO url_overrides (vin, url, updatedAt, original_url)
+       VALUES ($vin, $url, $updatedAt, $original)`
+    ).run({ $vin: vin, $url: url, $updatedAt: new Date().toISOString(), $original: original });
+    db.prepare("UPDATE listings SET url = $url WHERE vin = $vin").run({ $url: url, $vin: vin });
+  })();
 }
 
-export function removeUrlOverride(vin: string): void {
+/**
+ * Remove a URL override. With a stored original, the listing's URL goes back
+ * to it. Legacy rows have no original: the row is deleted and the listing's
+ * URL stays as is until the next refresh.
+ */
+export function removeUrlOverride(vin: string): { removed: boolean; restored: boolean } {
   const db = getDb();
-  db.prepare("DELETE FROM url_overrides WHERE vin = $vin").run({ $vin: vin });
+  return db.transaction(() => {
+    const row = db.prepare("SELECT original_url FROM url_overrides WHERE vin = ?").get(vin) as { original_url: string | null } | null;
+    if (!row) return { removed: false, restored: false };
+    db.prepare("DELETE FROM url_overrides WHERE vin = ?").run(vin);
+    if (row.original_url) {
+      db.prepare("UPDATE listings SET url = ? WHERE vin = ?").run(row.original_url, vin);
+      return { removed: true, restored: true };
+    }
+    return { removed: true, restored: false };
+  })();
 }
 
-export function getUrlOverrides(): { vin: string; url: string; updatedAt: string }[] {
+export function getUrlOverrides(): { vin: string; url: string; updatedAt: string; originalUrl: string | null }[] {
   const db = getDb();
   return db
-    .prepare("SELECT vin, url, updatedAt FROM url_overrides ORDER BY updatedAt DESC")
-    .all() as { vin: string; url: string; updatedAt: string }[];
+    .prepare("SELECT vin, url, updatedAt, original_url AS originalUrl FROM url_overrides ORDER BY updatedAt DESC")
+    .all() as { vin: string; url: string; updatedAt: string; originalUrl: string | null }[];
 }
-
 // --- Favorites ---
 
 export function favoriteVin(vin: string, note: string = ""): void {
@@ -643,75 +669,148 @@ export function getScraperLogs(limit: number = 50): ScraperLogEntry[] {
   `).all({ $limit: limit }) as ScraperLogEntry[];
 }
 
+/** Each source's most recent full-refresh log row (type = 'refresh'). */
+export function getLatestRefreshLogBySource(): ScraperLogEntry[] {
+  const db = getDb();
+  return db.prepare(`
+    SELECT s.refreshId, s.source, s.status, s.rawCount, s.dedupedCount, s.filteredCount, s.errorMessage,
+           s.durationMs, s.timestamp, COALESCE(s.type, 'refresh') AS type
+    FROM scraper_logs s
+    WHERE s.id = (
+      SELECT s2.id FROM scraper_logs s2
+      WHERE s2.source = s.source AND COALESCE(s2.type, 'refresh') = 'refresh'
+      ORDER BY s2.timestamp DESC, s2.id DESC LIMIT 1
+    )
+  `).all() as ScraperLogEntry[];
+}
+
+/** Active, non-excluded cars that pass every rule except the 14-day seen window. */
+export function getStaleCount(now: number = Date.now()): number {
+  const excluded = new Set((getDb().prepare("SELECT vin FROM excluded_vins").all() as { vin: string }[]).map((r) => r.vin));
+  const fresh = new Date(now).toISOString();
+  return getAllListings().filter((l) =>
+    !excluded.has(l.vin) && !isBuyable(l, now) && isBuyable({ ...l, lastSeen: fresh }, now),
+  ).length;
+}
 // --- Listing field overrides ---
 
-const OVERRIDE_FIELDS = [
+export const OVERRIDE_FIELDS = [
   'price', 'mileage', 'year', 'trim', 'exteriorColor', 'interiorColor',
-  'seatCount', 'dealerName', 'dealerLocation', 'titleStatus', 'accidentHistory',
+  'seatCount', 'dealerName', 'dealerLocation', 'titleStatus', 'accidentHistory', 'imageUrl',
 ] as const;
+type OverrideField = typeof OVERRIDE_FIELDS[number];
+
+/** Fields where clearing means NULL; the other text fields clear to "". */
+const NULL_WHEN_CLEARED = new Set<string>(["imageUrl", "titleStatus", "seatCount"]);
+const TEXT_FIELDS = new Set<string>(["trim", "exteriorColor", "interiorColor", "dealerName", "dealerLocation", "accidentHistory"]);
+
+function parseJsonArray(v: unknown): string[] | null {
+  if (typeof v !== "string") return null;
+  try { const a = JSON.parse(v); return Array.isArray(a) ? a.filter((x) => typeof x === "string") : null; } catch { return null; }
+}
+function parseJsonObject(v: unknown): Record<string, any> | null {
+  if (typeof v !== "string") return null;
+  try { const o = JSON.parse(v); return o && typeof o === "object" && !Array.isArray(o) ? o : null; } catch { return null; }
+}
+
+/**
+ * The keys a stored override row sets, with the value each writes. New rows
+ * list their keys in fields_set, and a key set to null or "" clears the field.
+ * Legacy rows (no fields_set) keep the old rule: non-null columns only.
+ */
+function overrideEntries(row: any): [OverrideField, any][] {
+  const set = parseJsonArray(row.fields_set);
+  if (set) return OVERRIDE_FIELDS.filter((f) => set.includes(f)).map((f) => [f, row[f] ?? null] as [OverrideField, any]);
+  return OVERRIDE_FIELDS.filter((f) => row[f] != null).map((f) => [f, row[f]] as [OverrideField, any]);
+}
+
+/** Value written for an override key: null or "" clears the field. */
+function clearedValue(field: string, value: any): any {
+  if (value === null || value === "") {
+    if (NULL_WHEN_CLEARED.has(field)) return null;
+    if (TEXT_FIELDS.has(field)) return "";
+  }
+  return value;
+}
 
 export function updateListingFields(vin: string, fields: Record<string, any>): void {
   const db = getDb();
+  db.transaction(() => {
+    const existing = db.prepare('SELECT * FROM listing_overrides WHERE vin = ?').get(vin) as any;
+    const current = db.prepare('SELECT * FROM listings WHERE vin = ?').get(vin) as any;
+    const incoming = OVERRIDE_FIELDS.filter((f) => fields[f] !== undefined);
 
-  // Get existing overrides to merge (preserve fields not being updated)
-  const existing = db.prepare('SELECT * FROM listing_overrides WHERE vin = ?').get(vin) as any;
-  const now = new Date().toISOString();
+    // Keys the user has set: earlier ones (legacy rows: their non-null columns) plus these
+    const keys = new Set<string>(existing ? overrideEntries(existing).map(([k]) => k) : []);
+    for (const f of incoming) keys.add(f);
 
-  const merged: Record<string, any> = {};
-  for (const f of OVERRIDE_FIELDS) {
-    merged[f] = fields[f] !== undefined ? fields[f] : (existing?.[f] ?? null);
-  }
-
-  db.prepare(`
-    INSERT OR REPLACE INTO listing_overrides (vin, price, mileage, year, trim, exteriorColor, interiorColor, seatCount, dealerName, dealerLocation, titleStatus, accidentHistory, updatedAt)
-    VALUES ($vin, $price, $mileage, $year, $trim, $exteriorColor, $interiorColor, $seatCount, $dealerName, $dealerLocation, $titleStatus, $accidentHistory, $updatedAt)
-  `).run({
-    $vin: vin,
-    $price: merged.price,
-    $mileage: merged.mileage,
-    $year: merged.year,
-    $trim: merged.trim,
-    $exteriorColor: merged.exteriorColor,
-    $interiorColor: merged.interiorColor,
-    $seatCount: merged.seatCount,
-    $dealerName: merged.dealerName,
-    $dealerLocation: merged.dealerLocation,
-    $titleStatus: merged.titleStatus,
-    $accidentHistory: merged.accidentHistory,
-    $updatedAt: now,
-  });
-
-  // Apply directly to listings table
-  const setClauses: string[] = [];
-  const params: Record<string, any> = { $vin: vin };
-  for (const [key, value] of Object.entries(fields)) {
-    if (OVERRIDE_FIELDS.includes(key as any) && value !== undefined) {
-      setClauses.push(`${key} = $${key}`);
-      params[`$${key}`] = value;
+    // Each field's pre-edit value, taken at that field's first edit. A legacy
+    // row's already-overridden fields have no known original, so none is recorded.
+    const original = (existing && parseJsonObject(existing.original)) ?? {};
+    const legacy = !!existing && !parseJsonArray(existing.fields_set);
+    for (const f of incoming) {
+      if (f in original) continue;
+      if (legacy && existing[f] != null) continue;
+      if (current) original[f] = current[f] ?? null;
     }
-  }
-  if (setClauses.length > 0) {
-    db.prepare(`UPDATE listings SET ${setClauses.join(', ')} WHERE vin = $vin`).run(params);
-  }
+
+    const values: Record<string, any> = {};
+    for (const f of OVERRIDE_FIELDS) {
+      values[`$${f}`] = fields[f] !== undefined ? clearedValue(f, fields[f]) : (existing?.[f] ?? null);
+    }
+    db.prepare(`
+      INSERT OR REPLACE INTO listing_overrides (vin, price, mileage, year, trim, exteriorColor, interiorColor, seatCount, dealerName, dealerLocation, titleStatus, accidentHistory, imageUrl, original, fields_set, updatedAt)
+      VALUES ($vin, $price, $mileage, $year, $trim, $exteriorColor, $interiorColor, $seatCount, $dealerName, $dealerLocation, $titleStatus, $accidentHistory, $imageUrl, $original, $fields_set, $updatedAt)
+    `).run({
+      $vin: vin,
+      ...values,
+      $original: JSON.stringify(original),
+      $fields_set: JSON.stringify(OVERRIDE_FIELDS.filter((f) => keys.has(f))),
+      $updatedAt: new Date().toISOString(),
+    });
+
+    // Apply the edited keys to the listing now
+    if (incoming.length > 0) {
+      const params: Record<string, any> = { $vin: vin };
+      for (const f of incoming) params[`$${f}`] = values[`$${f}`];
+      db.prepare(`UPDATE listings SET ${incoming.map((f) => `${f} = $${f}`).join(', ')} WHERE vin = $vin`).run(params);
+    }
+  })();
 }
 
-export function removeListingOverrides(vin: string): void {
+/**
+ * Remove all field overrides for a VIN. A row that stored originals puts
+ * exactly those keys back. Legacy rows stored none: the row is deleted and the
+ * listing keeps its current values until the next refresh.
+ */
+export function removeListingOverrides(vin: string): { removed: boolean; restored: string[]; originalStored: boolean } {
   const db = getDb();
-  db.prepare('DELETE FROM listing_overrides WHERE vin = ?').run(vin);
+  return db.transaction(() => {
+    const row = db.prepare('SELECT * FROM listing_overrides WHERE vin = ?').get(vin) as any;
+    if (!row) return { removed: false, restored: [], originalStored: false };
+    db.prepare('DELETE FROM listing_overrides WHERE vin = ?').run(vin);
+    const original = parseJsonObject(row.original);
+    if (!original) return { removed: true, restored: [], originalStored: false };
+    const keys = OVERRIDE_FIELDS.filter((f) => f in original);
+    if (keys.length > 0) {
+      const params: Record<string, any> = { $vin: vin };
+      for (const f of keys) params[`$${f}`] = original[f];
+      db.prepare(`UPDATE listings SET ${keys.map((f) => `${f} = $${f}`).join(', ')} WHERE vin = $vin`).run(params);
+    }
+    return { removed: true, restored: keys, originalStored: true };
+  })();
 }
 
-export function getListingOverrides(): { vin: string; fields: Record<string, any>; updatedAt: string }[] {
+export function getListingOverrides(): { vin: string; fields: Record<string, any>; updatedAt: string; originalStored: boolean }[] {
   const db = getDb();
   const rows = db.prepare('SELECT * FROM listing_overrides').all() as any[];
-  return rows.map(r => {
-    const fields: Record<string, any> = {};
-    for (const f of OVERRIDE_FIELDS) {
-      if (r[f] != null) fields[f] = r[f];
-    }
-    return { vin: r.vin, fields, updatedAt: r.updatedAt };
-  });
+  return rows.map(r => ({
+    vin: r.vin,
+    fields: Object.fromEntries(overrideEntries(r)),
+    updatedAt: r.updatedAt,
+    originalStored: parseJsonObject(r.original) !== null,
+  }));
 }
-
 // --- Enrichment cache ---
 
 export interface EnrichmentData {
@@ -836,47 +935,20 @@ export function getListingsByVins(vins: string[]): { vin: string; price: number;
   `).all(...vins) as { vin: string; price: number; mileage: number; interiorColor: string; imageUrl: string; dealerName: string; dealerLocation: string }[];
 }
 
-/** Re-apply all listing_overrides after a scraper refresh upsert */
+/** Re-apply all listing_overrides after a scraper refresh or enrichment (manual edits win). */
 export function applyListingOverrides(): void {
   const db = getDb();
   const overrides = db.prepare('SELECT * FROM listing_overrides').all() as any[];
   if (overrides.length === 0) return;
-
-  const update = db.prepare(`
-    UPDATE listings SET
-      price = CASE WHEN $price IS NOT NULL THEN $price ELSE price END,
-      mileage = CASE WHEN $mileage IS NOT NULL THEN $mileage ELSE mileage END,
-      year = CASE WHEN $year IS NOT NULL THEN $year ELSE year END,
-      trim = CASE WHEN $trim IS NOT NULL THEN $trim ELSE trim END,
-      exteriorColor = CASE WHEN $exteriorColor IS NOT NULL THEN $exteriorColor ELSE exteriorColor END,
-      interiorColor = CASE WHEN $interiorColor IS NOT NULL THEN $interiorColor ELSE interiorColor END,
-      seatCount = CASE WHEN $seatCount IS NOT NULL THEN $seatCount ELSE seatCount END,
-      dealerName = CASE WHEN $dealerName IS NOT NULL THEN $dealerName ELSE dealerName END,
-      dealerLocation = CASE WHEN $dealerLocation IS NOT NULL THEN $dealerLocation ELSE dealerLocation END,
-      titleStatus = CASE WHEN $titleStatus IS NOT NULL THEN $titleStatus ELSE titleStatus END,
-      accidentHistory = CASE WHEN $accidentHistory IS NOT NULL THEN $accidentHistory ELSE accidentHistory END
-    WHERE vin = $vin
-  `);
-
-  const transaction = db.transaction(() => {
+  db.transaction(() => {
     for (const o of overrides) {
-      update.run({
-        $vin: o.vin,
-        $price: o.price,
-        $mileage: o.mileage,
-        $year: o.year,
-        $trim: o.trim,
-        $exteriorColor: o.exteriorColor,
-        $interiorColor: o.interiorColor,
-        $seatCount: o.seatCount,
-        $dealerName: o.dealerName,
-        $dealerLocation: o.dealerLocation,
-        $titleStatus: o.titleStatus,
-        $accidentHistory: o.accidentHistory,
-      });
+      const entries = overrideEntries(o);
+      if (entries.length === 0) continue;
+      const params: Record<string, any> = { $vin: o.vin };
+      for (const [f, v] of entries) params[`$${f}`] = v;
+      db.prepare(`UPDATE listings SET ${entries.map(([f]) => `${f} = $${f}`).join(', ')} WHERE vin = $vin`).run(params);
     }
-  });
-  transaction();
+  })();
 }
 
 // --- Purge non-Plaid listings ---
