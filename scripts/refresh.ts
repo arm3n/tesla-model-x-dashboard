@@ -7,10 +7,10 @@ import { scrapeAutotrader } from "../src/scraper/autotrader.ts";
 import { scrapeEbayMotors } from "../src/scraper/ebay-motors.ts";
 import { scrapeEdmunds, scrapeEdmundsVdp } from "../src/scraper/edmunds.ts";
 import { scrapeAutoDev } from "../src/scraper/auto-dev.ts";
-import { normalize, filterListings } from "../src/normalize.ts";
+import { normalize } from "../src/normalize.ts";
 import {
   upsertListings,
-  markInactive,
+  getFilteredListings,
   getExistingListingsMap,
   insertScraperLog,
   applyEnrichmentCache,
@@ -43,14 +43,14 @@ export interface RefreshStats {
   filtered: number;
 }
 
-interface ScraperDef {
+export interface ScraperDef {
   name: string;
   key: keyof Omit<RefreshStats, "total" | "filtered">;
   fn: (onProgress?: ProgressCallback, onPartialResults?: (batch: RawListing[]) => void) => Promise<RawListing[]>;
   timeout: number; // ms — per-scraper timeout ceiling
 }
 
-const SCRAPERS: ScraperDef[] = [
+export const SCRAPERS: ScraperDef[] = [
   { name: "Tesla Inventory", key: "tesla", fn: scrapeTesla, timeout: 180_000 },
   { name: "MarketCheck", key: "marketcheck", fn: scrapeMarketCheck, timeout: 30_000 },
   { name: "Auto.dev", key: "autoDev", fn: scrapeAutoDev, timeout: 180_000 },
@@ -77,10 +77,68 @@ const SOURCE_KEY_MAP: Record<string, string> = {
   edmunds: "edmunds",
 };
 
+/** Outcome of one scraper run, used for logs and display only. */
+export type ScraperOutcome = "success" | "empty" | "error" | "timeout";
+
+/**
+ * Run one scraper with a timeout. Each scraper pushes results into a shared
+ * array as they arrive, so a timeout still returns the partial results.
+ * A rejection is "error", zero results is "empty", a timeout is "timeout".
+ */
+export function withTimeout(
+  runScraper: (partialResults: RawListing[]) => Promise<RawListing[]>,
+  name: string,
+  ms: number,
+  log: (msg: string) => void,
+  onScraperStatus?: ScraperStatusCallback,
+): Promise<{ results: RawListing[]; outcome: ScraperOutcome; error?: string; endMs: number }> {
+  const partialResults: RawListing[] = [];
+  return new Promise((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        const endMs = Date.now();
+        log(`[${name}] Timed out after ${ms / 1000}s — returning ${partialResults.length} partial results`);
+        onScraperStatus?.(name, { status: "timeout", count: partialResults.length, startedAt: 0, finishedAt: endMs, message: `Timed out after ${ms / 1000}s` });
+        resolve({ results: [...partialResults], outcome: "timeout", error: `Timed out after ${ms / 1000}s`, endMs });
+      }
+    }, ms);
+    runScraper(partialResults).then(
+      (val) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          const endMs = Date.now();
+          onScraperStatus?.(name, { status: "done", count: val.length, startedAt: 0, finishedAt: endMs });
+          resolve({ results: val, outcome: val.length > 0 ? "success" : "empty", endMs });
+        }
+      },
+      (err) => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          const endMs = Date.now();
+          const msg = String(err).slice(0, 500);
+          log(`[${name}] Error: ${msg.slice(0, 200)}`);
+          onScraperStatus?.(name, { status: "error", count: partialResults.length, startedAt: 0, finishedAt: endMs, message: msg.slice(0, 200) });
+          resolve({ results: [...partialResults], outcome: "error", error: msg, endMs });
+        }
+      },
+    );
+  });
+}
+
+export interface RefreshOptions {
+  /** Scraper table to run (tests inject stubs). Defaults to SCRAPERS. */
+  scrapers?: ScraperDef[];
+}
+
 export async function refresh(
   onProgress?: ProgressCallback,
   onlySources?: string[],
   onScraperStatus?: ScraperStatusCallback,
+  options: RefreshOptions = {},
 ): Promise<RefreshStats> {
   const log = (msg: string) => {
     console.log(msg);
@@ -89,15 +147,16 @@ export async function refresh(
 
   log("Starting data refresh...");
   const start = Date.now();
+  const allScrapers = options.scrapers ?? SCRAPERS;
 
   // Filter scrapers if specific sources requested
-  let activescrapers = SCRAPERS;
+  let activescrapers = allScrapers;
   if (onlySources && onlySources.length > 0) {
     const allowedKeys = new Set(
       onlySources.map((s) => SOURCE_KEY_MAP[s.toLowerCase()] ?? s.toLowerCase())
     );
-    activescrapers = SCRAPERS.filter((s) => allowedKeys.has(s.key));
-    log(`Running ${activescrapers.length} of ${SCRAPERS.length} scrapers: ${activescrapers.map(s => s.name).join(", ")}`);
+    activescrapers = allScrapers.filter((s) => allowedKeys.has(s.key));
+    log(`Running ${activescrapers.length} of ${allScrapers.length} scrapers: ${activescrapers.map(s => s.name).join(", ")}`);
   }
 
   const refreshId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -109,50 +168,6 @@ export async function refresh(
   }
 
   // Run scrapers with per-source timing and per-scraper timeout
-
-  // Shared mutable array pattern: each scraper pushes results incrementally.
-  // On timeout, withTimeout returns whatever partial results have been collected.
-  function withTimeout(
-    runScraper: (partialResults: RawListing[]) => Promise<RawListing[]>,
-    name: string,
-    ms: number,
-  ): Promise<{ results: RawListing[]; timedOut: boolean; endMs: number }> {
-    const partialResults: RawListing[] = [];
-    return new Promise((resolve) => {
-      let settled = false;
-      const timer = setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          const endMs = Date.now();
-          log(`[${name}] Timed out after ${ms / 1000}s — returning ${partialResults.length} partial results`);
-          onScraperStatus?.(name, { status: "timeout", count: partialResults.length, startedAt: 0, finishedAt: endMs, message: `Timed out after ${ms / 1000}s` });
-          resolve({ results: [...partialResults], timedOut: true, endMs });
-        }
-      }, ms);
-      runScraper(partialResults).then(
-        (val) => {
-          if (!settled) {
-            settled = true;
-            clearTimeout(timer);
-            const endMs = Date.now();
-            onScraperStatus?.(name, { status: "done", count: val.length, startedAt: 0, finishedAt: endMs });
-            resolve({ results: val, timedOut: false, endMs });
-          }
-        },
-        (err) => {
-          if (!settled) {
-            settled = true;
-            clearTimeout(timer);
-            const endMs = Date.now();
-            log(`[${name}] Error: ${String(err).slice(0, 200)}`);
-            onScraperStatus?.(name, { status: "error", count: partialResults.length, startedAt: 0, finishedAt: endMs, message: String(err).slice(0, 200) });
-            resolve({ results: [...partialResults], timedOut: false, endMs });
-          }
-        },
-      );
-    });
-  }
-
   const scraperTimings: { scraper: ScraperDef; startMs: number }[] =
     activescrapers.map((s) => ({ scraper: s, startMs: Date.now() }));
 
@@ -181,6 +196,8 @@ export async function refresh(
         },
         scraper.name,
         scraper.timeout,
+        log,
+        onScraperStatus,
       );
     })
   );
@@ -200,23 +217,18 @@ export async function refresh(
   };
 
   const allRaw: RawListing[] = [];
-  const rawByScraper: { scraper: ScraperDef; raw: RawListing[]; durationMs: number; status: "success" | "timeout" | "error"; error?: string }[] = [];
+  const rawByScraper: { scraper: ScraperDef; raw: RawListing[]; durationMs: number; status: ScraperOutcome; error?: string }[] = [];
 
   for (let i = 0; i < scraperTimings.length; i++) {
     const result = results[i]!;
     const { scraper, startMs } = scraperTimings[i]!;
 
     if (result.status === "fulfilled") {
-      const { results: scraperResults, timedOut, endMs } = result.value;
+      const { results: scraperResults, outcome, error, endMs } = result.value;
       const durationMs = endMs - startMs;
       stats[scraper.key] = scraperResults.length;
       allRaw.push(...scraperResults);
-      rawByScraper.push({
-        scraper,
-        raw: scraperResults,
-        durationMs,
-        status: timedOut ? "timeout" : "success",
-      });
+      rawByScraper.push({ scraper, raw: scraperResults, durationMs, status: outcome, error });
     } else {
       const durationMs = Date.now() - startMs;
       const errMsg = String(result.reason).slice(0, 500);
@@ -236,51 +248,51 @@ export async function refresh(
   const plaidOnly = normalized.filter(l => !l.trim || l.trim === "Plaid");
   log(`${plaidOnly.length} Plaid listings (${normalized.length - plaidOnly.length} non-Plaid removed)`);
 
-  const filtered = filterListings(plaidOnly);
-  stats.filtered = filtered.length;
-  log(`${filtered.length} listings match filters (HW4 + 6-seat + clean title + no accidents)`);
+  // Nothing is deactivated: cars not seen in this run simply keep their old
+  // lastSeen and drop out of the default view after SEEN_WINDOW_DAYS.
+  if (plaidOnly.length > 0) {
+    log("Saving to database...");
+    upsertListings(plaidOnly);
 
-  log("Saving to database...");
-  upsertListings(plaidOnly);
+    // Fill blanks from cached enrichment data (dealer site data)
+    applyEnrichmentCache();
 
-  // Mark vehicles no longer found by any scraper as inactive (sold/delisted).
-  // Only on full refreshes — partial refreshes shouldn't deactivate other sources' VINs.
-  if (!onlySources || onlySources.length === 0) {
-    const activeVins = new Set(normalized.map((l) => l.vin));
-    markInactive(activeVins);
-    log(`Marked inactive: VINs not in current ${activeVins.size} results`);
+    // Re-apply manual field overrides (user edits persist across refreshes)
+    applyListingOverrides();
+  } else {
+    log("No listings returned; database left unchanged.");
   }
 
-  // Fill blanks from cached enrichment data (dealer site data)
-  applyEnrichmentCache();
+  // Filtered count comes from the final rows, using the dashboard's own filter
+  const filteredVins = new Set(getFilteredListings().map(l => l.vin.toUpperCase()));
+  stats.filtered = filteredVins.size;
+  log(`${stats.filtered} listings match the dashboard filter`);
 
-  // Re-apply manual field overrides (user edits persist across refreshes)
-  applyListingOverrides();
-
-  // Build per-source dedup/filter counts from normalized results
+  // Per-source dedup count: VINs whose winning record came from that source
   const SOURCE_NAME_MAP: Record<string, string> = {
     tesla: "tesla", marketcheck: "marketcheck", autoDev: "auto.dev",
     autotrader: "autotrader", truecar: "truecar", edmunds: "edmunds",
     ebay: "ebay", carsCom: "cars.com", carGurus: "cargurus",
   };
-
   const dedupBySource: Record<string, number> = {};
-  const filtBySource: Record<string, number> = {};
   for (const l of plaidOnly) dedupBySource[l.source] = (dedupBySource[l.source] || 0) + 1;
-  for (const l of filtered) filtBySource[l.source] = (filtBySource[l.source] || 0) + 1;
 
   // Write scraper logs
   const ts = new Date().toISOString();
   for (const entry of rawByScraper) {
     const sourceName = SOURCE_NAME_MAP[entry.scraper.key] || entry.scraper.key;
+    // Filtered count: only VINs this source returned in this run
+    const returned = new Set(entry.raw.map(r => String(r.vin).toUpperCase()));
+    let filteredCount = 0;
+    for (const v of returned) if (filteredVins.has(v)) filteredCount++;
     insertScraperLog({
       refreshId,
       source: entry.scraper.name,
       status: entry.status,
       rawCount: entry.raw.length,
       dedupedCount: dedupBySource[sourceName] || 0,
-      filteredCount: filtBySource[sourceName] || 0,
-      errorMessage: entry.error || (entry.status === "timeout" ? `Timed out after ${entry.scraper.timeout / 1000}s` : null),
+      filteredCount,
+      errorMessage: entry.error ?? null,
       durationMs: entry.durationMs,
       timestamp: ts,
       type: "refresh",
@@ -293,20 +305,37 @@ export async function refresh(
   return stats;
 }
 
+export type EdmundsVdpRunner = (
+  vins: { vin: string; year: number }[],
+  onProgress?: (msg: string) => void,
+) => Promise<RawListing[]>;
+
+export interface RefreshVinsOptions {
+  /** Scraper table to run (tests inject stubs). Defaults to SCRAPERS. */
+  scrapers?: ScraperDef[];
+  /** Edmunds per-VIN runner (tests inject a stub). Defaults to scrapeEdmundsVdp. */
+  edmundsVdp?: EdmundsVdpRunner;
+}
+
 /**
  * Per-VIN re-scrape: fetches fresh data for specific VINs without running
- * the full paginated scrapers. For Edmunds, uses curl on VDP pages (fast).
- * For other sources, falls back to running the full scraper and filtering.
+ * the full paginated scrapers. For Edmunds, uses the per-VIN VDP fetcher.
+ * For other sources, runs the full scraper and keeps the requested VINs.
+ * A VIN that is not returned is reported as "not found (unchecked)"; nothing
+ * is marked sold or hidden.
  */
 export async function refreshVins(
   vins: { vin: string; year: number; source: string }[],
   onProgress?: ProgressCallback,
   onScraperStatus?: ScraperStatusCallback,
+  options: RefreshVinsOptions = {},
 ): Promise<{ updated: number; missing: string[] }> {
   const log = (msg: string) => {
     console.log(msg);
     onProgress?.(msg);
   };
+  const allScrapers = options.scrapers ?? SCRAPERS;
+  const edmundsVdp: EdmundsVdpRunner = options.edmundsVdp ?? scrapeEdmundsVdp;
 
   // Group VINs by source key
   const bySource = new Map<string, { vin: string; year: number }[]>();
@@ -318,18 +347,19 @@ export async function refreshVins(
 
   const rescrapeId = `rescrape-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const allRaw: RawListing[] = [];
-  const logEntries: { scraper: string; sourceKey: string; raw: RawListing[]; status: "success" | "error"; durationMs: number; error?: string }[] = [];
+  const logEntries: { scraper: string; sourceKey: string; requested: string[]; raw: RawListing[]; status: ScraperOutcome; durationMs: number; error?: string }[] = [];
 
   // Initialize scraper statuses
   for (const [sourceKey] of bySource) {
-    const scraper = SCRAPERS.find((s) => s.key === sourceKey);
+    const scraper = allScrapers.find((s) => s.key === sourceKey);
     const name = scraper?.name ?? sourceKey;
     onScraperStatus?.(name, { status: "pending", count: 0, startedAt: Date.now() });
   }
 
   for (const [sourceKey, sourceVins] of bySource) {
-    const scraper = SCRAPERS.find((s) => s.key === sourceKey);
+    const scraper = allScrapers.find((s) => s.key === sourceKey);
     const name = scraper?.name ?? sourceKey;
+    const requested = sourceVins.map((v) => v.vin);
     const startMs = Date.now();
     onScraperStatus?.(name, { status: "running", count: 0, startedAt: startMs });
 
@@ -338,7 +368,7 @@ export async function refreshVins(
       log(`[Edmunds] Re-scraping ${sourceVins.length} VIN(s) via VDP...`);
       let vdpCount = 0;
       try {
-        const sourceRaw = await scrapeEdmundsVdp(sourceVins, (msg) => {
+        const sourceRaw = await edmundsVdp(sourceVins, (msg) => {
           log(msg);
           if (msg.includes("Got data for")) {
             vdpCount++;
@@ -348,81 +378,78 @@ export async function refreshVins(
         allRaw.push(...sourceRaw);
         const durationMs = Date.now() - startMs;
         onScraperStatus?.(name, { status: "done", count: sourceRaw.length, startedAt: startMs, finishedAt: Date.now() });
-        logEntries.push({ scraper: name, sourceKey, raw: sourceRaw, status: "success", durationMs });
+        logEntries.push({ scraper: name, sourceKey, requested, raw: sourceRaw, status: sourceRaw.length > 0 ? "success" : "empty", durationMs });
         log(`[Edmunds] VDP re-scrape: ${sourceRaw.length}/${sourceVins.length} VIN(s) updated`);
       } catch (err) {
         const durationMs = Date.now() - startMs;
         onScraperStatus?.(name, { status: "error", count: 0, startedAt: startMs, finishedAt: Date.now(), message: String(err).slice(0, 200) });
-        logEntries.push({ scraper: name, sourceKey, raw: [], status: "error", durationMs, error: String(err).slice(0, 200) });
+        logEntries.push({ scraper: name, sourceKey, requested, raw: [], status: "error", durationMs, error: String(err).slice(0, 200) });
         log(`[Edmunds] VDP error: ${err}`);
       }
     } else {
       if (!scraper) {
         log(`Unknown source: ${sourceKey}`);
         onScraperStatus?.(name, { status: "error", count: 0, startedAt: startMs, finishedAt: Date.now(), message: "Unknown source" });
-        logEntries.push({ scraper: name, sourceKey, raw: [], status: "error", durationMs: Date.now() - startMs, error: "Unknown source" });
+        logEntries.push({ scraper: name, sourceKey, requested, raw: [], status: "error", durationMs: Date.now() - startMs, error: "Unknown source" });
         continue;
       }
       log(`[${scraper.name}] Running scraper for ${sourceVins.length} VIN(s)...`);
-      try {
-        const results = await scraper.fn(log);
-        const vinSet = new Set(sourceVins.map((v) => v.vin.toUpperCase()));
-        const matched = results.filter((r) => vinSet.has(r.vin.toUpperCase()));
-        allRaw.push(...matched);
-        const durationMs = Date.now() - startMs;
-        onScraperStatus?.(name, { status: "done", count: matched.length, startedAt: startMs, finishedAt: Date.now() });
-        logEntries.push({ scraper: name, sourceKey, raw: matched, status: "success", durationMs });
-        log(`[${scraper.name}] Found ${matched.length}/${sourceVins.length} requested VIN(s)`);
-      } catch (err) {
-        const durationMs = Date.now() - startMs;
-        onScraperStatus?.(name, { status: "error", count: 0, startedAt: startMs, finishedAt: Date.now(), message: String(err).slice(0, 200) });
-        logEntries.push({ scraper: name, sourceKey, raw: [], status: "error", durationMs, error: String(err).slice(0, 200) });
-        log(`[${scraper.name}] Error: ${err}`);
-      }
-    }
-  }
-
-  // Identify VINs not found by any scraper — may be sold/delisted
-  const foundVins = new Set(allRaw.map(r => r.vin.toUpperCase()));
-  const missingVins = vins.filter(v => !foundVins.has(v.vin.toUpperCase()));
-  if (missingVins.length > 0) {
-    const vinList = missingVins.map(v => v.vin).join(", ");
-    log(`[rescrape] ${missingVins.length} VIN(s) not found — possibly sold/delisted: ${vinList}`);
-  }
-
-  if (allRaw.length === 0) {
-    log("No results to update.");
-    // Still write scraper logs even with 0 results
-    const ts = new Date().toISOString();
-    for (const entry of logEntries) {
-      insertScraperLog({
-        refreshId: rescrapeId,
-        source: entry.scraper,
-        status: entry.status,
-        rawCount: entry.raw.length,
-        dedupedCount: 0,
-        filteredCount: 0,
-        errorMessage: entry.error || null,
-        durationMs: entry.durationMs,
-        timestamp: ts,
-        type: "rescrape",
+      const vinSet = new Set(requested.map((v) => v.toUpperCase()));
+      const run = await withTimeout(
+        async (partialResults) => {
+          const r = await scraper.fn(log, (batch) => { partialResults.push(...batch); });
+          if (partialResults.length === 0) partialResults.push(...r);
+          return r;
+        },
+        scraper.name,
+        scraper.timeout,
+        log,
+      );
+      const matched = run.results.filter((r) => vinSet.has(String(r.vin).toUpperCase()));
+      allRaw.push(...matched);
+      const durationMs = run.endMs - startMs;
+      const status: ScraperOutcome = run.outcome === "success" && matched.length === 0 ? "empty" : run.outcome;
+      onScraperStatus?.(name, {
+        status: run.outcome === "error" ? "error" : run.outcome === "timeout" ? "timeout" : "done",
+        count: matched.length, startedAt: startMs, finishedAt: Date.now(), message: run.error,
       });
+      logEntries.push({ scraper: name, sourceKey, requested, raw: matched, status, durationMs, error: run.error });
+      log(`[${scraper.name}] Found ${matched.length}/${sourceVins.length} requested VIN(s)`);
     }
-    return { updated: 0, missing: missingVins.map(v => v.vin) };
   }
 
-  // Normalize and upsert (Plaid only)
-  const existing = getExistingListingsMap();
-  const normalized = await normalize(allRaw, existing);
-  const plaidOnly = normalized.filter(l => !l.trim || l.trim === "Plaid");
-  log(`Upserting ${plaidOnly.length} listing(s)...`);
-  upsertListings(plaidOnly);
-  applyEnrichmentCache();
-  applyListingOverrides();
+  // Report each VIN as found or not found (unchecked). Nothing is marked sold.
+  const foundVins = new Set(allRaw.map(r => String(r.vin).toUpperCase()));
+  for (const v of vins) {
+    log(`[rescrape] ${v.vin}: ${foundVins.has(v.vin.toUpperCase()) ? "found" : "not found (unchecked)"}`);
+  }
+  const missingVins = vins.filter(v => !foundVins.has(v.vin.toUpperCase()));
 
-  // Write scraper logs
+  let updated = 0;
+  if (allRaw.length > 0) {
+    // Normalize and upsert (Plaid only)
+    const existing = getExistingListingsMap();
+    const normalized = await normalize(allRaw, existing);
+    const plaidOnly = normalized.filter(l => !l.trim || l.trim === "Plaid");
+    log(`Upserting ${plaidOnly.length} listing(s)...`);
+    if (plaidOnly.length > 0) {
+      upsertListings(plaidOnly);
+      applyEnrichmentCache();
+      applyListingOverrides();
+    }
+    updated = plaidOnly.length;
+  } else {
+    log("No results to update.");
+  }
+
+  // Write scraper logs (one per source); unchecked VINs are listed in the message
   const ts = new Date().toISOString();
   for (const entry of logEntries) {
+    const found = new Set(entry.raw.map(r => String(r.vin).toUpperCase()));
+    const unchecked = entry.requested.filter(v => !found.has(v.toUpperCase()));
+    const parts: string[] = [];
+    if (entry.error) parts.push(entry.error);
+    if (unchecked.length > 0) parts.push(`not found (unchecked): ${unchecked.join(", ")}`);
     insertScraperLog({
       refreshId: rescrapeId,
       source: entry.scraper,
@@ -430,14 +457,14 @@ export async function refreshVins(
       rawCount: entry.raw.length,
       dedupedCount: entry.raw.length, // rescrape targets specific VINs, no dedup
       filteredCount: entry.raw.length,
-      errorMessage: entry.error || null,
+      errorMessage: parts.length > 0 ? parts.join("; ") : null,
       durationMs: entry.durationMs,
       timestamp: ts,
       type: "rescrape",
     });
   }
 
-  return { updated: plaidOnly.length, missing: missingVins.map(v => v.vin) };
+  return { updated, missing: missingVins.map(v => v.vin) };
 }
 
 // Run directly

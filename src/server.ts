@@ -1,50 +1,138 @@
 import { resolve } from "path";
-import { getFilteredListings, getAllListings, excludeVin, unexcludeVin, getExcludedVins, setHw4Override, setUrlOverride, removeUrlOverride, getUrlOverrides, favoriteVin, unfavoriteVin, getFavorites, getScraperLogs, insertScraperLog, updateListingFields, removeListingOverrides, getListingOverrides, purgeNonPlaid, markPossiblySold } from "./db.ts";
+import { getFilteredListings, getAllListings, excludeVin, unexcludeVin, getExcludedVins, setHw4Override, setUrlOverride, removeUrlOverride, getUrlOverrides, favoriteVin, unfavoriteVin, getFavorites, getScraperLogs, insertScraperLog, updateListingFields, removeListingOverrides, getListingOverrides, purgeNonPlaid } from "./db.ts";
 import { refresh, refreshVins } from "../scripts/refresh.ts";
 import type { ScraperStatus } from "../scripts/refresh.ts";
 import { runEnrichment, runEnrichmentForVins } from "./scraper/enrich.ts";
 
-// Purge non-Plaid listings on startup
-const purged = purgeNonPlaid();
-if (purged > 0) console.log(`[startup] Purged ${purged} non-Plaid listings from DB`);
-
 const PUBLIC_DIR = resolve(import.meta.dir, "../public");
-const PORT = parseInt(process.env.PORT || "3000", 10);
 
-let refreshInProgress = false;
-let refreshLog: { time: number; msg: string; type: string }[] = [];
-let refreshSeq = 0;
-let scraperStatuses: Record<string, ScraperStatus> = {};
+/** Enrichment result as the server reads it. `details` is missing on the no-key path; `skipped` arrives in 1C. */
+export interface EnrichOutcome {
+  candidates: number;
+  searched: number;
+  enriched: number;
+  details?: { vin: string; fields: string[]; dealerUrl: string | null }[];
+  skipped?: boolean;
+}
 
-// SSE: connected clients
-const sseClients = new Set<ReadableStreamDefaultController>();
+/** Work runners the handler calls. Required: tests inject stubs, `import.meta.main` passes the real ones. */
+export interface FetchHandlerDeps {
+  refresh: typeof refresh;
+  refreshVins: typeof refreshVins;
+  runEnrichment: (onProgress?: (msg: string) => void) => Promise<EnrichOutcome>;
+  runEnrichmentForVins: (vins: string[], onProgress?: (msg: string) => void) => Promise<EnrichOutcome>;
+}
 
-function sseEmit(event: string, data: any) {
-  const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
-  for (const ctrl of sseClients) {
-    try { ctrl.enqueue(payload); } catch { sseClients.delete(ctrl); }
+function isSkipped(result: EnrichOutcome): boolean {
+  return !Array.isArray(result.details) || ("skipped" in result && result.skipped === true);
+}
+
+export function createFetchHandler(deps: FetchHandlerDeps): (req: Request) => Promise<Response> {
+  let refreshInProgress = false;
+  let refreshLog: { time: number; msg: string; type: string }[] = [];
+  let refreshSeq = 0;
+  let scraperStatuses: Record<string, ScraperStatus> = {};
+
+  // SSE: connected clients
+  const sseClients = new Set<ReadableStreamDefaultController>();
+
+  function sseEmit(event: string, data: any) {
+    const payload = `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const ctrl of sseClients) {
+      try { ctrl.enqueue(payload); } catch { sseClients.delete(ctrl); }
+    }
   }
-}
 
-function logProgress(msg: string, type: string = "info") {
-  const entry = { time: Date.now(), msg, type };
-  refreshLog.push(entry);
-  sseEmit("progress", entry);
-}
-
-function updateScraperStatus(name: string, status: ScraperStatus) {
-  // Preserve startedAt from initial "running" update
-  const existing = scraperStatuses[name];
-  if (existing && status.startedAt === 0) {
-    status.startedAt = existing.startedAt;
+  function logProgress(msg: string, type: string = "info") {
+    const entry = { time: Date.now(), msg, type };
+    refreshLog.push(entry);
+    sseEmit("progress", entry);
   }
-  scraperStatuses[name] = status;
-  sseEmit("scraper", { name, status });
-}
 
-const server = Bun.serve({
-  port: PORT,
-  async fetch(req) {
+  function updateScraperStatus(name: string, status: ScraperStatus) {
+    // Preserve startedAt from initial "running" update
+    const existing = scraperStatuses[name];
+    if (existing && status.startedAt === 0) {
+      status.startedAt = existing.startedAt;
+    }
+    scraperStatuses[name] = status;
+    sseEmit("scraper", { name, status });
+  }
+
+  function beginJob() {
+    refreshInProgress = true;
+    refreshLog = [];
+    refreshSeq++;
+    scraperStatuses = {};
+  }
+
+  function endJob() {
+    refreshInProgress = false;
+    sseEmit("done", { inProgress: false });
+  }
+
+  /** Run an enrichment job in the background and log its outcome (success, skipped or error). */
+  function startEnrichment(label: string, run: (onProgress: (msg: string) => void) => Promise<EnrichOutcome>) {
+    const enrichId = `enrich-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const startMs = Date.now();
+    updateScraperStatus("Enrichment", { status: "running", count: 0, startedAt: startMs });
+
+    run((msg) => {
+      logProgress(msg);
+      // Parse enrichment progress from messages like "[enrich] VIN: enriched ..."
+      const enrichedMatch = msg.match(/enriched \(([^)]+)\)/);
+      if (enrichedMatch) {
+        const current = (scraperStatuses["Enrichment"]?.count || 0) + 1;
+        updateScraperStatus("Enrichment", { status: "running", count: current, startedAt: startMs, message: msg });
+      }
+    })
+      .then((result) => {
+        const skipped = isSkipped(result);
+        const details = result.details ?? [];
+        updateScraperStatus("Enrichment", { status: "done", count: result.enriched ?? 0, startedAt: startMs, finishedAt: Date.now(), message: skipped ? "skipped" : undefined });
+        logProgress(
+          skipped
+            ? `${label} skipped (no search key or nothing to do)`
+            : `${label} done: ${result.enriched} enriched of ${result.candidates} candidates`,
+          "done",
+        );
+        // Build per-VIN detail summary for the log
+        const detailStr = details.length > 0
+          ? details.map(d => `${d.vin}: ${d.fields.join(', ')}${d.dealerUrl ? ' (' + d.dealerUrl + ')' : ''}`).join('; ')
+          : null;
+        insertScraperLog({
+          refreshId: enrichId,
+          source: "Enrichment",
+          status: skipped ? "skipped" : "success",
+          rawCount: result.candidates ?? 0,
+          dedupedCount: result.searched ?? 0,
+          filteredCount: result.enriched ?? 0,
+          errorMessage: detailStr,
+          durationMs: Date.now() - startMs,
+          timestamp: new Date().toISOString(),
+          type: "enrich",
+        });
+      })
+      .catch((err) => {
+        updateScraperStatus("Enrichment", { status: "error", count: 0, startedAt: startMs, finishedAt: Date.now(), message: String(err).slice(0, 200) });
+        logProgress("Enrichment error: " + String(err), "error");
+        insertScraperLog({
+          refreshId: enrichId,
+          source: "Enrichment",
+          status: "error",
+          rawCount: 0,
+          dedupedCount: 0,
+          filteredCount: 0,
+          errorMessage: String(err).slice(0, 500),
+          durationMs: Date.now() - startMs,
+          timestamp: new Date().toISOString(),
+          type: "enrich",
+        });
+      })
+      .finally(endJob);
+  }
+
+  return async function fetch(req: Request): Promise<Response> {
     const url = new URL(req.url);
 
     if (url.pathname === "/api/listings") {
@@ -288,66 +376,9 @@ const server = Bun.serve({
       if (refreshInProgress) {
         return Response.json({ error: "Refresh in progress, try after it completes" }, { status: 409 });
       }
-      refreshInProgress = true;
-      refreshLog = [];
-      refreshSeq++;
-      scraperStatuses = {};
-
-      const enrichId = `enrich-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const startMs = Date.now();
+      beginJob();
       logProgress("Starting VIN enrichment...");
-      updateScraperStatus("Enrichment", { status: "running", count: 0, startedAt: startMs });
-
-      runEnrichment((msg) => {
-        logProgress(msg);
-        // Parse enrichment progress from messages like "[enrich] VIN: enriched ..."
-        const enrichedMatch = msg.match(/enriched \(([^)]+)\)/);
-        if (enrichedMatch) {
-          const current = (scraperStatuses["Enrichment"]?.count || 0) + 1;
-          updateScraperStatus("Enrichment", { status: "running", count: current, startedAt: startMs, message: msg });
-        }
-      })
-        .then((result) => {
-          updateScraperStatus("Enrichment", { status: "done", count: result.enriched, startedAt: startMs, finishedAt: Date.now() });
-          logProgress(`Enrichment done: ${result.enriched} enriched of ${result.candidates} candidates`, "done");
-          // Build per-VIN detail summary for the log
-          const detailStr = result.details.length > 0
-            ? result.details.map(d => `${d.vin}: ${d.fields.join(', ')}${d.dealerUrl ? ' (' + d.dealerUrl + ')' : ''}`).join('; ')
-            : null;
-          insertScraperLog({
-            refreshId: enrichId,
-            source: "Enrichment",
-            status: "success",
-            rawCount: result.candidates,
-            dedupedCount: result.searched,
-            filteredCount: result.enriched,
-            errorMessage: detailStr,
-            durationMs: Date.now() - startMs,
-            timestamp: new Date().toISOString(),
-            type: "enrich",
-          });
-        })
-        .catch((err) => {
-          updateScraperStatus("Enrichment", { status: "error", count: 0, startedAt: startMs, finishedAt: Date.now(), message: String(err).slice(0, 200) });
-          logProgress("Enrichment error: " + String(err), "error");
-          insertScraperLog({
-            refreshId: enrichId,
-            source: "Enrichment",
-            status: "error",
-            rawCount: 0,
-            dedupedCount: 0,
-            filteredCount: 0,
-            errorMessage: String(err).slice(0, 500),
-            durationMs: Date.now() - startMs,
-            timestamp: new Date().toISOString(),
-            type: "enrich",
-          });
-        })
-        .finally(() => {
-          refreshInProgress = false;
-          sseEmit("done", { inProgress: false });
-        });
-
+      startEnrichment("Enrichment", (onProgress) => deps.runEnrichment(onProgress));
       return Response.json({ success: true, message: "Enrichment started" });
     }
 
@@ -360,66 +391,10 @@ const server = Bun.serve({
       if (!body.vins || !Array.isArray(body.vins) || body.vins.length === 0) {
         return Response.json({ error: "vins array required" }, { status: 400 });
       }
-
-      refreshInProgress = true;
-      refreshLog = [];
-      refreshSeq++;
-      scraperStatuses = {};
-
-      const enrichId = `enrich-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-      const startMs = Date.now();
-      const vinCount = body.vins.length;
-      logProgress(`Starting targeted enrichment for ${vinCount} VINs...`);
-      updateScraperStatus("Enrichment", { status: "running", count: 0, startedAt: startMs });
-
-      runEnrichmentForVins(body.vins, (msg) => {
-        logProgress(msg);
-        const enrichedMatch = msg.match(/enriched \(([^)]+)\)/);
-        if (enrichedMatch) {
-          const current = (scraperStatuses["Enrichment"]?.count || 0) + 1;
-          updateScraperStatus("Enrichment", { status: "running", count: current, startedAt: startMs, message: msg });
-        }
-      })
-        .then((result) => {
-          updateScraperStatus("Enrichment", { status: "done", count: result.enriched, startedAt: startMs, finishedAt: Date.now() });
-          logProgress(`Targeted enrichment done: ${result.enriched} enriched of ${result.candidates} VINs`, "done");
-          const detailStr = result.details.length > 0
-            ? result.details.map(d => `${d.vin}: ${d.fields.join(', ')}${d.dealerUrl ? ' (' + d.dealerUrl + ')' : ''}`).join('; ')
-            : null;
-          insertScraperLog({
-            refreshId: enrichId,
-            source: "Enrichment",
-            status: "success",
-            rawCount: result.candidates,
-            dedupedCount: result.searched,
-            filteredCount: result.enriched,
-            errorMessage: detailStr,
-            durationMs: Date.now() - startMs,
-            timestamp: new Date().toISOString(),
-            type: "enrich",
-          });
-        })
-        .catch((err) => {
-          updateScraperStatus("Enrichment", { status: "error", count: 0, startedAt: startMs, finishedAt: Date.now(), message: String(err).slice(0, 200) });
-          logProgress("Enrichment error: " + String(err), "error");
-          insertScraperLog({
-            refreshId: enrichId,
-            source: "Enrichment",
-            status: "error",
-            rawCount: 0,
-            dedupedCount: 0,
-            filteredCount: 0,
-            errorMessage: String(err).slice(0, 500),
-            durationMs: Date.now() - startMs,
-            timestamp: new Date().toISOString(),
-            type: "enrich",
-          });
-        })
-        .finally(() => {
-          refreshInProgress = false;
-          sseEmit("done", { inProgress: false });
-        });
-
+      const vinList = body.vins;
+      beginJob();
+      logProgress(`Starting targeted enrichment for ${vinList.length} VINs...`);
+      startEnrichment("Targeted enrichment", (onProgress) => deps.runEnrichmentForVins(vinList, onProgress));
       return Response.json({ success: true, message: "Enrichment started" });
     }
 
@@ -450,97 +425,30 @@ const server = Bun.serve({
         console.error("[refresh] Failed to parse request body:", err);
       }
 
-      refreshInProgress = true;
-      refreshLog = [];
-      refreshSeq++;
-      scraperStatuses = {};
+      beginJob();
 
       if (vins) {
-        // Per-VIN re-scrape mode (fast — skips full pagination)
-        const label = `${vins.length} VIN(s)`;
-        logProgress(`Re-scraping ${label}...`);
+        // Per-VIN re-scrape mode (fast — skips full pagination). Nothing is marked sold.
+        logProgress(`Re-scraping ${vins.length} VIN(s)...`);
 
-        refreshVins(vins, (msg) => logProgress(msg), updateScraperStatus)
-          .then(async (result) => {
-            if (result.missing.length === 0) {
-              logProgress(`Done! Re-scraped ${result.updated} listing(s)`, "done");
-              return;
+        deps.refreshVins(vins, (msg) => logProgress(msg), updateScraperStatus)
+          .then((result) => {
+            let msg = `Done! Re-scraped ${result.updated} listing(s)`;
+            if (result.missing.length > 0) {
+              msg += ` — ${result.missing.length} not found (unchecked)`;
             }
-
-            // Auto-enrich missing VINs — verify against dealer sites before marking sold
-            const autoEnrichId = `auto-enrich-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-            const autoEnrichStart = Date.now();
-            logProgress(`${result.missing.length} VIN(s) not found by scraper — checking dealer sites...`);
-            try {
-              const enrichResult = await runEnrichmentForVins(result.missing, (msg) => logProgress(msg));
-              const enrichedVins = new Set(enrichResult.details.map(d => d.vin));
-              const stillMissing = result.missing.filter(v => !enrichedVins.has(v));
-
-              if (stillMissing.length > 0) {
-                markPossiblySold(stillMissing);
-                logProgress(`Marked ${stillMissing.length} VIN(s) as possibly sold: ${stillMissing.join(", ")}`);
-              }
-              if (enrichedVins.size > 0) {
-                logProgress(`${enrichedVins.size} VIN(s) still found on dealer sites — updated data`);
-              }
-
-              // Write scraper log for the auto-enrich step
-              const detailParts: string[] = [];
-              for (const d of enrichResult.details) {
-                detailParts.push(`${d.vin}: ${d.fields.join(", ")}${d.dealerUrl ? " (" + d.dealerUrl + ")" : ""}`);
-              }
-              if (stillMissing.length > 0) {
-                detailParts.push(`POSSIBLY SOLD: ${stillMissing.join(", ")}`);
-              }
-              insertScraperLog({
-                refreshId: autoEnrichId,
-                source: "Auto-Enrich (sold check)",
-                status: "success",
-                rawCount: result.missing.length,
-                dedupedCount: enrichResult.searched,
-                filteredCount: enrichResult.enriched,
-                errorMessage: detailParts.length > 0 ? detailParts.join("; ") : null,
-                durationMs: Date.now() - autoEnrichStart,
-                timestamp: new Date().toISOString(),
-                type: "enrich",
-              });
-
-              let msg = `Done! Re-scraped ${result.updated} listing(s)`;
-              if (stillMissing.length > 0) {
-                msg += ` — ${stillMissing.length} possibly sold`;
-              }
-              logProgress(msg, "done");
-            } catch (err) {
-              // Enrichment failed — still mark as possibly sold based on scraper miss alone
-              markPossiblySold(result.missing);
-              insertScraperLog({
-                refreshId: autoEnrichId,
-                source: "Auto-Enrich (sold check)",
-                status: "error",
-                rawCount: result.missing.length,
-                dedupedCount: 0,
-                filteredCount: 0,
-                errorMessage: `Failed: ${String(err).slice(0, 300)}; marked ${result.missing.length} VIN(s) as possibly sold`,
-                durationMs: Date.now() - autoEnrichStart,
-                timestamp: new Date().toISOString(),
-                type: "enrich",
-              });
-              logProgress(`Enrichment check failed (${String(err).slice(0, 100)}) — marked ${result.missing.length} VIN(s) as possibly sold`, "done");
-            }
+            logProgress(msg, "done");
           })
           .catch((err) => {
             logProgress("Error: " + String(err), "error");
           })
-          .finally(() => {
-            refreshInProgress = false;
-          sseEmit("done", { inProgress: false });
-          });
+          .finally(endJob);
       } else {
         // Full refresh mode
         const label = sources ? sources.join(", ") : "all sources";
         logProgress(`Starting data refresh (${label})...`);
 
-        refresh((msg) => logProgress(msg), sources, updateScraperStatus)
+        deps.refresh((msg) => logProgress(msg), sources, updateScraperStatus)
           .then((stats) => {
             logProgress(
               `Done! ${stats.filtered} filtered listings (${stats.total} total)`,
@@ -550,10 +458,7 @@ const server = Bun.serve({
           .catch((err) => {
             logProgress("Error: " + String(err), "error");
           })
-          .finally(() => {
-            refreshInProgress = false;
-          sseEmit("done", { inProgress: false });
-          });
+          .finally(endJob);
       }
 
       return Response.json({ success: true, message: "Refresh started" });
@@ -568,7 +473,18 @@ const server = Bun.serve({
     }
 
     return new Response("Not Found", { status: 404 });
-  },
-});
+  };
+}
 
-console.log(`Dashboard running at http://localhost:${PORT}`);
+if (import.meta.main) {
+  // Purge non-Plaid listings on startup (VIN rule only; user tables are kept)
+  const purged = purgeNonPlaid();
+  if (purged > 0) console.log(`[startup] Purged ${purged} non-Plaid listings from DB`);
+
+  const PORT = parseInt(process.env.PORT || "3000", 10);
+  Bun.serve({
+    port: PORT,
+    fetch: createFetchHandler({ refresh, refreshVins, runEnrichment, runEnrichmentForVins }),
+  });
+  console.log(`Dashboard running at http://localhost:${PORT}`);
+}

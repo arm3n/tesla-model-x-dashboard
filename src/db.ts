@@ -1,15 +1,46 @@
 import { Database } from "bun:sqlite";
 import type { Listing } from "./scraper/types.ts";
 import { resolve } from "path";
+import { computeCompleteness } from "./completeness.ts";
+import { isEmptyValue, isBadTitle } from "./rules.ts";
 
-const DB_PATH = resolve(import.meta.dir, "../data/listings.db");
+/** The live database. Tests must never open it. */
+const LIVE_DB_PATH = resolve(import.meta.dir, "../data/listings.db");
+
+/** Default view shows cars seen within this many days. */
+export const SEEN_WINDOW_DAYS = 14;
 
 let _db: Database | null = null;
+let _dbPath: string | null = null;
+
+/** Resolve the DB path from DASHBOARD_DB (read on every call), refusing the live DB under test. */
+function resolveDbPath(): string {
+  const env = process.env.DASHBOARD_DB;
+  const path = env ? resolve(env) : LIVE_DB_PATH;
+  if (process.env.NODE_ENV === "test") {
+    if (!env) throw new Error("DASHBOARD_DB must be set under test");
+    if (path.toLowerCase() === LIVE_DB_PATH.toLowerCase()) {
+      throw new Error("DASHBOARD_DB points at the live database; refused under test");
+    }
+  }
+  return path;
+}
+
+export function closeDb(): void {
+  if (_db) {
+    _db.close();
+    _db = null;
+    _dbPath = null;
+  }
+}
 
 export function getDb(): Database {
-  if (_db) return _db;
+  const path = resolveDbPath();
+  if (_db && _dbPath === path) return _db;
+  closeDb();
 
-  _db = new Database(DB_PATH, { create: true });
+  _db = new Database(path, { create: true });
+  _dbPath = path;
   _db.exec("PRAGMA journal_mode = WAL");
   _db.exec("PRAGMA foreign_keys = ON");
 
@@ -154,44 +185,58 @@ export function getDb(): Database {
   return _db;
 }
 
+/** Stored row shape used by the upsert merge. */
+interface StoredRow {
+  vin: string;
+  source: string;
+  url: string;
+  price: number;
+  mileage: number;
+  year: number;
+  trim: string;
+  exteriorColor: string;
+  interiorColor: string;
+  seatCount: number | null;
+  hw4Status: string;
+  dealerName: string;
+  dealerLocation: string;
+  imageUrl: string | null;
+  listedDate: string | null;
+  firstSeen: string;
+  titleStatus: string | null;
+  accidentHistory: string;
+}
+
+const validPrice = (n: number) => Number.isFinite(n) && n >= 1000;
+const validMileage = (n: number) => Number.isFinite(n) && n > 0;
+const validYear = (n: number) => Number.isFinite(n) && n >= 2000;
+const validSeats = (n: number | null | undefined): n is number => n != null && Number.isFinite(n) && n > 0;
+
+/** Ensure a value is a primitive string (SQLite rejects objects/undefined). */
+const toStr = (v: unknown): string =>
+  v == null ? "" : typeof v === "string" ? v : typeof v === "object" ? JSON.stringify(v) : String(v);
+const toNum = (v: unknown): number => (typeof v === "number" && Number.isFinite(v) ? v : Number(v) || 0);
+
+/** Pick the incoming text value unless it is blank or a placeholder. */
+function pickText(incoming: unknown, stored: string): string {
+  const s = toStr(incoming);
+  return isEmptyValue(s) ? stored : s;
+}
+function pickNullableText(incoming: unknown, stored: string | null): string | null {
+  const s = toStr(incoming);
+  return isEmptyValue(s) ? stored : s;
+}
+
+/**
+ * Upsert listings. The newest sighting wins source, url and every valid or
+ * non-empty field; blanks and placeholders keep the stored value; a bad title
+ * or an accident is never washed away. Rules are computed here in TypeScript
+ * over the pre-fetched rows, then written with INSERT ... ON CONFLICT DO UPDATE
+ * (never INSERT OR REPLACE: price_history has a foreign key to listings).
+ */
 export function upsertListings(listings: Listing[]): void {
+  if (listings.length === 0) return;
   const db = getDb();
-
-  // Source priority: lower = preferred. When a VIN already exists from a
-  // higher-priority source, keep that source's core data (source, url,
-  // price, dealer, etc.) and only update metadata (lastSeen, fill blanks).
-  const SOURCE_PRIORITY_SQL = `
-    CASE listings.source
-      WHEN 'tesla' THEN 0
-      WHEN 'marketcheck' THEN 1
-      WHEN 'auto.dev' THEN 2
-      WHEN 'autotrader' THEN 3
-      WHEN 'cars.com' THEN 4
-      WHEN 'truecar' THEN 5
-      WHEN 'edmunds' THEN 6
-      WHEN 'ebay' THEN 7
-      WHEN 'cargurus' THEN 8
-      ELSE 99
-    END`;
-  const NEW_PRIORITY_SQL = `
-    CASE $source
-      WHEN 'tesla' THEN 0
-      WHEN 'marketcheck' THEN 1
-      WHEN 'auto.dev' THEN 2
-      WHEN 'autotrader' THEN 3
-      WHEN 'cars.com' THEN 4
-      WHEN 'truecar' THEN 5
-      WHEN 'edmunds' THEN 6
-      WHEN 'ebay' THEN 7
-      WHEN 'cargurus' THEN 8
-      ELSE 99
-    END`;
-
-  // "New wins" condition: new listing has higher completeness, OR same completeness but better source priority
-  const NEW_WINS = `(
-    $completenessScore > listings.completeness_score
-    OR ($completenessScore = listings.completeness_score AND ${NEW_PRIORITY_SQL} <= ${SOURCE_PRIORITY_SQL})
-  )`;
 
   const upsert = db.prepare(`
     INSERT INTO listings (
@@ -204,49 +249,30 @@ export function upsertListings(listings: Listing[]): void {
       $vin, $source, $url, $price, $mileage, $year, $trim,
       $exteriorColor, $interiorColor, $seatCount, $hw4Status,
       $dealerName, $dealerLocation, $imageUrl, $listedDate,
-      $firstSeen, $lastSeen, $isActive, $titleStatus, $accidentHistory,
+      $firstSeen, $lastSeen, 1, $titleStatus, $accidentHistory,
       $completenessScore, $urlVerified
     )
     ON CONFLICT(vin) DO UPDATE SET
-      source = CASE WHEN ${NEW_WINS} THEN $source ELSE listings.source END,
-      url = CASE
-        WHEN vin IN (SELECT vin FROM url_overrides) THEN (SELECT url FROM url_overrides WHERE url_overrides.vin = listings.vin)
-        WHEN ${NEW_WINS} THEN $url
-        ELSE listings.url END,
-      price = CASE WHEN ${NEW_WINS} THEN $price ELSE listings.price END,
-      mileage = CASE WHEN ${NEW_WINS} THEN $mileage ELSE listings.mileage END,
-      year = CASE WHEN ${NEW_WINS} THEN $year ELSE listings.year END,
-      trim = CASE WHEN ${NEW_WINS} THEN $trim ELSE listings.trim END,
-      exteriorColor = CASE
-        WHEN ${NEW_WINS} THEN $exteriorColor
-        WHEN listings.exteriorColor = '' THEN $exteriorColor
-        ELSE listings.exteriorColor END,
-      interiorColor = CASE
-        WHEN ${NEW_WINS} THEN $interiorColor
-        WHEN listings.interiorColor = '' THEN $interiorColor
-        ELSE listings.interiorColor END,
-      seatCount = COALESCE(
-        CASE WHEN ${NEW_WINS} THEN $seatCount ELSE listings.seatCount END,
-        $seatCount, listings.seatCount),
-      hw4Status = CASE
-        WHEN vin IN (SELECT vin FROM hw4_overrides) THEN listings.hw4Status
-        ELSE $hw4Status
-      END,
-      dealerName = CASE WHEN ${NEW_WINS} THEN $dealerName ELSE listings.dealerName END,
-      dealerLocation = CASE WHEN ${NEW_WINS} THEN $dealerLocation ELSE listings.dealerLocation END,
-      imageUrl = COALESCE(
-        CASE WHEN ${NEW_WINS} THEN $imageUrl ELSE listings.imageUrl END,
-        $imageUrl, listings.imageUrl),
-      listedDate = COALESCE($listedDate, listings.listedDate),
+      source = $source,
+      url = $url,
+      price = $price,
+      mileage = $mileage,
+      year = $year,
+      trim = $trim,
+      exteriorColor = $exteriorColor,
+      interiorColor = $interiorColor,
+      seatCount = $seatCount,
+      hw4Status = $hw4Status,
+      dealerName = $dealerName,
+      dealerLocation = $dealerLocation,
+      imageUrl = $imageUrl,
+      listedDate = $listedDate,
       lastSeen = $lastSeen,
-      isActive = $isActive,
-      titleStatus = COALESCE($titleStatus, listings.titleStatus),
-      accidentHistory = CASE
-        WHEN $accidentHistory != 'unknown' THEN $accidentHistory
-        ELSE COALESCE(listings.accidentHistory, 'unknown')
-      END,
-      completeness_score = CASE WHEN ${NEW_WINS} THEN $completenessScore ELSE listings.completeness_score END,
-      url_verified = CASE WHEN ${NEW_WINS} THEN $urlVerified ELSE listings.url_verified END,
+      isActive = 1,
+      titleStatus = $titleStatus,
+      accidentHistory = $accidentHistory,
+      completeness_score = $completenessScore,
+      url_verified = $urlVerified,
       possiblySold = NULL
   `);
 
@@ -256,81 +282,127 @@ export function upsertListings(listings: Listing[]): void {
 
   const now = new Date().toISOString();
 
-  // Bulk-fetch existing prices into a Map (eliminates N+1 SELECT per listing)
-  const existingPrices = new Map<string, number>();
+  // Bulk-fetch existing rows and overrides (no per-listing SELECT)
+  const existing = new Map<string, StoredRow>();
   const vins = listings.map(l => l.vin);
   for (let i = 0; i < vins.length; i += 500) {
     const chunk = vins.slice(i, i + 500);
-    const placeholders = chunk.map(() => '?').join(',');
-    const rows = db.prepare(`SELECT vin, price FROM listings WHERE vin IN (${placeholders})`).all(...chunk) as { vin: string; price: number }[];
-    for (const r of rows) {
-      existingPrices.set(r.vin, r.price);
-    }
+    const placeholders = chunk.map(() => "?").join(",");
+    const rows = db.prepare(`SELECT * FROM listings WHERE vin IN (${placeholders})`).all(...chunk) as StoredRow[];
+    for (const r of rows) existing.set(r.vin, r);
   }
-
-  const transaction = db.transaction(() => {
-    for (const listing of listings) {
-      // Check if price changed (using pre-fetched Map instead of per-row SELECT)
-      const existingPrice = existingPrices.get(listing.vin);
-      if (existingPrice !== undefined && existingPrice !== listing.price) {
-        insertPrice.run({
-          $vin: listing.vin,
-          $price: listing.price,
-          $date: now,
-        });
-      }
-
-      // Ensure all values are primitives (SQLite rejects objects/undefined)
-      const s = (v: unknown): string =>
-        v == null ? "" : typeof v === "string" ? v : typeof v === "object" ? JSON.stringify(v) : String(v);
-      const sn = (v: unknown): string | null =>
-        v == null ? null : typeof v === "string" ? v : typeof v === "object" ? JSON.stringify(v) : String(v);
-
-      upsert.run({
-        $vin: listing.vin,
-        $source: s(listing.source),
-        $url: s(listing.url),
-        $price: listing.price || 0,
-        $mileage: listing.mileage || 0,
-        $year: listing.year || 0,
-        $trim: s(listing.trim),
-        $exteriorColor: s(listing.exteriorColor),
-        $interiorColor: s(listing.interiorColor),
-        $seatCount: listing.seatCount ?? null,
-        $hw4Status: s(listing.hw4Status) || "no",
-        $dealerName: s(listing.dealerName),
-        $dealerLocation: s(listing.dealerLocation),
-        $imageUrl: sn(listing.imageUrl),
-        $listedDate: sn(listing.listedDate),
-        $firstSeen: s(listing.firstSeen),
-        $lastSeen: s(listing.lastSeen),
-        $isActive: listing.isActive ? 1 : 0,
-        $titleStatus: sn(listing.titleStatus),
-        $accidentHistory: s(listing.accidentHistory) || "unknown",
-        $completenessScore: listing.completenessScore ?? 0,
-        $urlVerified: listing.urlVerified ? 1 : 0,
-      });
-    }
-  });
-
-  transaction();
-}
-
-export function markInactive(activeVins: Set<string>): void {
-  const db = getDb();
-  const allVins = db
-    .prepare("SELECT vin FROM listings WHERE isActive = 1")
-    .all() as { vin: string }[];
-
-  const deactivate = db.prepare(
-    "UPDATE listings SET isActive = 0 WHERE vin = $vin"
+  const urlOverrides = new Map(
+    (db.prepare("SELECT vin, url FROM url_overrides").all() as { vin: string; url: string }[]).map(r => [r.vin, r.url]),
+  );
+  const hw4Overrides = new Set(
+    (db.prepare("SELECT vin FROM hw4_overrides").all() as { vin: string }[]).map(r => r.vin),
+  );
+  const priceOverrides = new Set(
+    (db.prepare("SELECT vin FROM listing_overrides WHERE price IS NOT NULL").all() as { vin: string }[]).map(r => r.vin),
   );
 
   const transaction = db.transaction(() => {
-    for (const row of allVins) {
-      if (!activeVins.has(row.vin)) {
-        deactivate.run({ $vin: row.vin });
+    for (const listing of listings) {
+      const old = existing.get(listing.vin);
+      const inPrice = toNum(listing.price);
+      const inMileage = toNum(listing.mileage);
+      const inYear = toNum(listing.year);
+      const inSeats = listing.seatCount;
+      const inUrl = toStr(listing.url);
+      const inTitle = toStr(listing.titleStatus);
+      const inAccident = toStr(listing.accidentHistory) || "unknown";
+
+      let merged: Omit<StoredRow, "vin" | "firstSeen">;
+      if (!old) {
+        merged = {
+          source: toStr(listing.source),
+          url: urlOverrides.get(listing.vin) ?? inUrl,
+          price: validPrice(inPrice) ? inPrice : 0,
+          mileage: validMileage(inMileage) ? inMileage : 0,
+          year: inYear,
+          trim: toStr(listing.trim),
+          exteriorColor: toStr(listing.exteriorColor),
+          interiorColor: toStr(listing.interiorColor),
+          seatCount: validSeats(inSeats) ? inSeats : null,
+          hw4Status: toStr(listing.hw4Status) || "no",
+          dealerName: toStr(listing.dealerName),
+          dealerLocation: toStr(listing.dealerLocation),
+          imageUrl: pickNullableText(listing.imageUrl, null),
+          listedDate: pickNullableText(listing.listedDate, null),
+          titleStatus: isEmptyValue(inTitle) ? null : inTitle,
+          accidentHistory: inAccident,
+        };
+      } else {
+        const keepTitle = isEmptyValue(inTitle) || (isBadTitle(old.titleStatus) && !isBadTitle(inTitle));
+        const keepAccident = isEmptyValue(inAccident) || old.accidentHistory === "accident";
+        merged = {
+          source: toStr(listing.source) || old.source,
+          url: urlOverrides.get(listing.vin) ?? (isEmptyValue(inUrl) ? old.url : inUrl),
+          price: validPrice(inPrice) ? inPrice : old.price,
+          mileage: validMileage(inMileage) ? inMileage : old.mileage,
+          year: validYear(inYear) ? inYear : old.year,
+          trim: pickText(listing.trim, old.trim),
+          exteriorColor: pickText(listing.exteriorColor, old.exteriorColor),
+          interiorColor: pickText(listing.interiorColor, old.interiorColor),
+          seatCount: validSeats(inSeats) ? inSeats : old.seatCount,
+          hw4Status: hw4Overrides.has(listing.vin) ? old.hw4Status : (toStr(listing.hw4Status) || "no"),
+          dealerName: pickText(listing.dealerName, old.dealerName),
+          dealerLocation: pickText(listing.dealerLocation, old.dealerLocation),
+          imageUrl: pickNullableText(listing.imageUrl, old.imageUrl),
+          listedDate: pickNullableText(listing.listedDate, old.listedDate),
+          titleStatus: keepTitle ? old.titleStatus : inTitle,
+          accidentHistory: keepAccident ? old.accidentHistory : inAccident,
+        };
+
+        // Price history: only a real change to a positive price, never for a manually priced VIN
+        if (merged.price !== old.price && merged.price > 0 && !priceOverrides.has(listing.vin)) {
+          insertPrice.run({ $vin: listing.vin, $price: merged.price, $date: now });
+        }
       }
+
+      const urlVerified = listing.urlVerified ?? true;
+      const completenessScore = computeCompleteness({
+        vin: listing.vin,
+        source: merged.source as Listing["source"],
+        url: merged.url,
+        price: merged.price,
+        mileage: merged.mileage,
+        year: merged.year,
+        trim: merged.trim,
+        exteriorColor: merged.exteriorColor,
+        interiorColor: merged.interiorColor,
+        seatCount: merged.seatCount,
+        dealerName: merged.dealerName,
+        dealerLocation: merged.dealerLocation,
+        imageUrl: merged.imageUrl,
+        listedDate: merged.listedDate,
+        titleStatus: merged.titleStatus,
+        accidentHistory: merged.accidentHistory as Listing["accidentHistory"],
+      }, urlVerified);
+
+      upsert.run({
+        $vin: listing.vin,
+        $source: merged.source,
+        $url: merged.url,
+        $price: merged.price,
+        $mileage: merged.mileage,
+        $year: merged.year,
+        $trim: merged.trim,
+        $exteriorColor: merged.exteriorColor,
+        $interiorColor: merged.interiorColor,
+        $seatCount: merged.seatCount,
+        $hw4Status: merged.hw4Status,
+        $dealerName: merged.dealerName,
+        $dealerLocation: merged.dealerLocation,
+        $imageUrl: merged.imageUrl,
+        $listedDate: merged.listedDate,
+        $firstSeen: toStr(listing.firstSeen) || now,
+        $lastSeen: toStr(listing.lastSeen) || now,
+        $titleStatus: merged.titleStatus,
+        $accidentHistory: merged.accidentHistory,
+        $completenessScore: completenessScore,
+        $urlVerified: urlVerified ? 1 : 0,
+      });
     }
   });
 
@@ -362,8 +434,9 @@ export function clearPossiblySold(vins: string[]): void {
   })();
 }
 
-export function getFilteredListings(): (Listing & { isFavorite: boolean; e_price: number | null; e_mileage: number | null; e_interiorColor: string | null; e_exteriorColor: string | null; e_imageUrl: string | null; e_dealerUrl: string | null; e_searchedAt: string | null })[] {
+export function getFilteredListings(now: number = Date.now()): (Listing & { isFavorite: boolean; e_price: number | null; e_mileage: number | null; e_interiorColor: string | null; e_exteriorColor: string | null; e_imageUrl: string | null; e_dealerUrl: string | null; e_searchedAt: string | null })[] {
   const db = getDb();
+  const seenCutoff = new Date(now - SEEN_WINDOW_DAYS * 24 * 60 * 60 * 1000).toISOString();
   const rows = db
     .prepare(
       `
@@ -386,10 +459,11 @@ export function getFilteredListings(): (Listing & { isFavorite: boolean; e_price
       AND (l.titleStatus IS NULL OR LOWER(l.titleStatus) NOT IN ('salvage', 'rebuilt', 'flood', 'lemon', 'junk', 'branded'))
       AND l.accidentHistory != 'accident'
       AND l.mileage <= 50000
+      AND l.lastSeen >= $seenCutoff
     ORDER BY isFavorite DESC, l.price ASC
   `
     )
-    .all() as any[];
+    .all({ $seenCutoff: seenCutoff }) as any[];
 
   return rows.map((r: any) => ({ ...r, isActive: r.isActive === 1, isFavorite: r.isFavorite === 1 }));
 }
@@ -415,7 +489,7 @@ export function getAllListings(): (Listing & { isFavorite: boolean; e_price: num
 
 export function getExistingListingsMap(): Map<string, Listing> {
   const db = getDb();
-  const rows = db.prepare("SELECT * FROM listings").all() as (Listing & {
+  const rows = db.prepare("SELECT * FROM listings").all() as (Omit<Listing, "isActive"> & {
     isActive: number;
   })[];
   const map = new Map<string, Listing>();
@@ -544,7 +618,7 @@ export function isFavorite(vin: string): boolean {
 export interface ScraperLogEntry {
   refreshId: string;
   source: string;
-  status: "success" | "error" | "skipped" | "timeout";
+  status: "success" | "error" | "skipped" | "timeout" | "empty" | "unchecked" | "disabled";
   rawCount: number;
   dedupedCount: number;
   filteredCount: number;
@@ -820,22 +894,21 @@ export function applyListingOverrides(): void {
 // --- Purge non-Plaid listings ---
 
 /**
- * Delete all non-Plaid listings from the DB and all related tables.
+ * Delete non-Plaid Model X listings, judged by VIN only.
  * VIN position 8 (1-indexed): '6' = Plaid, '5' = Long Range.
+ * Only scraped data is deleted; favorites, exclusions and overrides are kept.
  */
 export function purgeNonPlaid(): number {
   const db = getDb();
 
-  const condition = `
-    (length(vin) = 17 AND substr(vin, 4, 1) = 'X' AND substr(vin, 8, 1) != '6')
-    OR (trim != '' AND trim IS NOT NULL AND trim != 'Plaid')
-  `;
+  const condition = `length(vin) = 17 AND substr(vin, 4, 1) = 'X' AND substr(vin, 8, 1) != '6'`;
 
   const nonPlaid = db.prepare(`SELECT vin FROM listings WHERE ${condition}`).all() as { vin: string }[];
   if (nonPlaid.length === 0) return 0;
 
   const vins = nonPlaid.map(r => r.vin);
-  const tables = ["price_history", "enrichment_cache", "excluded_vins", "favorites", "hw4_overrides", "url_overrides", "listing_overrides", "listings"];
+  // price_history first: it has a foreign key to listings
+  const tables = ["price_history", "enrichment_cache", "listings"];
 
   // Bulk DELETE using IN clause, chunked to stay under SQLite's 999 variable limit
   const purge = db.transaction(() => {
