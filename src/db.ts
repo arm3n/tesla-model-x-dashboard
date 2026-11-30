@@ -3,12 +3,13 @@ import type { Listing } from "./scraper/types.ts";
 import { resolve } from "path";
 import { computeCompleteness } from "./completeness.ts";
 import { isEmptyValue, isBadTitle } from "./rules.ts";
+import { isBuyable, SEEN_WINDOW_MS } from "./normalize.ts";
 
 /** The live database. Tests must never open it. */
 const LIVE_DB_PATH = resolve(import.meta.dir, "../data/listings.db");
 
 /** Default view shows cars seen within this many days. */
-export const SEEN_WINDOW_DAYS = 14;
+export const SEEN_WINDOW_DAYS = SEEN_WINDOW_MS / (24 * 60 * 60 * 1000); // defined once in normalize.ts
 
 let _db: Database | null = null;
 let _dbPath: string | null = null;
@@ -446,38 +447,10 @@ export function clearPossiblySold(vins: string[]): void {
   })();
 }
 
-export function getFilteredListings(now: number = Date.now()): (Listing & { isFavorite: boolean; e_price: number | null; e_mileage: number | null; e_interiorColor: string | null; e_exteriorColor: string | null; e_imageUrl: string | null; e_dealerUrl: string | null; e_searchedAt: string | null })[] {
-  const db = getDb();
-  const seenCutoff = new Date(now - SEEN_WINDOW_DAYS * 24 * 60 * 60 * 1000).toISOString();
-  const rows = db
-    .prepare(
-      `
-    SELECT l.*,
-      CASE WHEN f.vin IS NOT NULL THEN 1 ELSE 0 END AS isFavorite,
-      e.price AS e_price, e.mileage AS e_mileage,
-      e.interiorColor AS e_interiorColor, e.exteriorColor AS e_exteriorColor,
-      e.imageUrl AS e_imageUrl, e.dealerUrl AS e_dealerUrl, e.searchedAt AS e_searchedAt
-    FROM listings l
-    LEFT JOIN favorites f ON l.vin = f.vin
-    LEFT JOIN enrichment_cache e ON l.vin = e.vin
-    WHERE l.isActive = 1
-      AND l.vin NOT IN (SELECT vin FROM excluded_vins)
-      AND l.hw4Status IN ('confirmed', 'likely', 'uncertain', 'ask dealer')
-      AND (l.interiorColor IS NULL OR LOWER(l.interiorColor) LIKE '%white%'
-           OR LOWER(l.interiorColor) NOT LIKE '%black%')
-      AND (l.seatCount = 6 OR l.seatCount IS NULL)
-      AND (l.trim = 'Plaid' OR l.trim IS NULL OR l.trim = '')
-      AND l.price <= 85000
-      AND (l.titleStatus IS NULL OR LOWER(l.titleStatus) NOT IN ('salvage', 'rebuilt', 'flood', 'lemon', 'junk', 'branded'))
-      AND l.accidentHistory != 'accident'
-      AND l.mileage <= 50000
-      AND l.lastSeen >= $seenCutoff
-    ORDER BY isFavorite DESC, l.price ASC
-  `
-    )
-    .all({ $seenCutoff: seenCutoff }) as any[];
-
-  return rows.map((r: any) => ({ ...r, isActive: r.isActive === 1, isFavorite: r.isFavorite === 1 }));
+export function getFilteredListings(now: number = Date.now()): ReturnType<typeof getAllListings> {
+  // One rule everywhere: all active listings, minus excluded VINs, through isBuyable
+  const excluded = new Set((getDb().prepare("SELECT vin FROM excluded_vins").all() as { vin: string }[]).map((r) => r.vin));
+  return getAllListings().filter((l) => !excluded.has(l.vin) && isBuyable(l, now));
 }
 
 export function getAllListings(): (Listing & { isFavorite: boolean; e_price: number | null; e_mileage: number | null; e_interiorColor: string | null; e_exteriorColor: string | null; e_imageUrl: string | null; e_dealerUrl: string | null; e_searchedAt: string | null })[] {

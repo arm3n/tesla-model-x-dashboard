@@ -196,32 +196,29 @@ export async function normalize(
   return listings;
 }
 
-export function filterListings(listings: Listing[]): Listing[] {
-  return listings.filter((l) => {
-    // HW4: keep confirmed, likely, or uncertain
-    if (l.hw4Status === "no") return false;
+const BUYABLE_HW4 = new Set(["confirmed", "likely", "uncertain", "ask dealer"]);
+export const SEEN_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
 
-    // Non-black interior
-    if (isBlackInterior(l.interiorColor)) return false;
+/**
+ * The one dashboard rule. A listing passes only if: HW4 is confirmed, likely,
+ * uncertain or "ask dealer"; the interior is not black; seats are 6 or
+ * unknown; trim is Plaid or empty; 1000 <= price <= 85000; mileage <= 50000;
+ * the title is not bad; there is no reported accident; and it was seen within
+ * 14 days of `now`.
+ */
+export function isBuyable(l: Pick<Listing, "hw4Status" | "interiorColor" | "seatCount" | "trim" | "price" | "mileage" | "titleStatus" | "accidentHistory" | "lastSeen">, now: number = Date.now()): boolean {
+  if (!BUYABLE_HW4.has(l.hw4Status)) return false;
+  if (isBlackInterior(l.interiorColor)) return false;
+  if (l.seatCount != null && l.seatCount !== 6) return false;
+  if (l.trim && l.trim !== "Plaid") return false;
+  if (!(l.price >= 1000 && l.price <= 85_000)) return false;
+  if (l.mileage > 50_000) return false;
+  if (isBadTitle(l.titleStatus)) return false;
+  if (l.accidentHistory === "accident") return false;
+  const seen = Date.parse(l.lastSeen);
+  return Number.isFinite(seen) && seen >= now - SEEN_WINDOW_MS;
+}
 
-    // 6-seater or unknown (show unknown with badge, don't exclude)
-    if (l.seatCount !== null && l.seatCount !== 6) return false;
-
-    // Filter out salvage/lemon/branded titles
-    if (isBadTitle(l.titleStatus)) return false;
-
-    // Plaid trim only (VIN-decoded; keep unknowns)
-    if (l.trim && l.trim !== "Plaid") return false;
-
-    // Max price $85k
-    if (l.price > 85_000) return false;
-
-    // Filter out vehicles with known accidents
-    if (l.accidentHistory === "accident") return false;
-
-    // ESA eligibility: must be under 50,000 miles
-    if (l.mileage > 50_000) return false;
-
-    return true;
-  });
+export function filterListings(listings: Listing[], now: number = Date.now()): Listing[] {
+  return listings.filter((l) => isBuyable(l, now));
 }

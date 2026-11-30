@@ -1,4 +1,5 @@
-export type Hw4Status = "confirmed" | "likely" | "uncertain" | "no";
+import type { Hw4Status } from "../scraper/types.ts";
+export type { Hw4Status };
 
 const YEAR_CODES: Record<string, number> = {
   N: 2022,
@@ -6,16 +7,19 @@ const YEAR_CODES: Record<string, number> = {
   R: 2024,
   S: 2025,
   T: 2026,
+  V: 2027,
+  W: 2028,
 };
 
 export function checkHw4(vin: string): Hw4Status {
+  vin = String(vin ?? "").toUpperCase();
   if (vin.length !== 17) return "no";
 
   // Position 4 must be X (Model X) — VIN is 0-indexed here
   if (vin[3] !== "X") return "no";
 
   const yearCode = vin[9];
-  const year = YEAR_CODES[yearCode];
+  const year = YEAR_CODES[yearCode!];
 
   if (!year) return "no";
 
@@ -37,8 +41,9 @@ export function checkHw4(vin: string): Hw4Status {
 }
 
 export function getYearFromVin(vin: string): number | null {
+  vin = String(vin ?? "").toUpperCase();
   if (vin.length !== 17) return null;
-  return YEAR_CODES[vin[9]] ?? null;
+  return YEAR_CODES[vin[9]!] ?? null;
 }
 
 /**
@@ -57,10 +62,11 @@ const SEAT_COUNT_BY_POS6: Record<string, number> = {
 };
 
 export function getSeatCountFromVin(vin: string): number | null {
+  vin = String(vin ?? "").toUpperCase();
   if (vin.length !== 17) return null;
   // Must be Model X (position 4 = X)
   if (vin[3] !== "X") return null;
-  return SEAT_COUNT_BY_POS6[vin[5]] ?? null;
+  return SEAT_COUNT_BY_POS6[vin[5]!] ?? null;
 }
 
 /**
@@ -75,7 +81,8 @@ const TRIM_BY_POS8: Record<string, string> = {
 };
 
 export function getTrimFromVin(vin: string): string | null {
+  vin = String(vin ?? "").toUpperCase();
   if (vin.length !== 17) return null;
   if (vin[3] !== "X") return null;
-  return TRIM_BY_POS8[vin[7]] ?? null;
+  return TRIM_BY_POS8[vin[7]!] ?? null;
 }

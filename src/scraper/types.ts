@@ -1,3 +1,6 @@
+/** HW4 status. "ask dealer" is set by hand when the VIN alone can't tell. */
+export type Hw4Status = "confirmed" | "likely" | "uncertain" | "ask dealer" | "no";
+
 export type Source =
   | "marketcheck"
   | "auto.dev"
@@ -20,7 +23,7 @@ export interface Listing {
   exteriorColor: string;
   interiorColor: string;
   seatCount: number | null;
-  hw4Status: "confirmed" | "likely" | "uncertain" | "no";
+  hw4Status: Hw4Status;
   dealerName: string;
   dealerLocation: string;
   imageUrl: string | null;
