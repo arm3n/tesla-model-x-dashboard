@@ -38,7 +38,7 @@ function listing(vin: string, over: Partial<Listing> = {}): Listing {
     accidentHistory: "clean", completenessScore: 10, urlVerified: true, ...over,
   };
 }
-function raw(vin: string, source = "edmunds", price = 79000): RawListing {
+function raw(vin: string, source: RawListing["source"] = "edmunds", price = 79000): RawListing {
   return {
     vin, source, url: `https://example.test/${vin}`, price, mileage: 10500, year: 2024, trim: "Plaid",
     exteriorColor: "Red", interiorColor: "Black", seatCount: 6, dealerName: "Dealer", dealerLocation: "CA",

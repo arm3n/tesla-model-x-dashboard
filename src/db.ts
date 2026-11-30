@@ -182,6 +182,18 @@ export function getDb(): Database {
     _db.exec(`ALTER TABLE enrichment_cache ADD COLUMN imageUrl TEXT`);
   } catch {}
 
+  // One-time steps, recorded so they never run twice
+  _db.exec(`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
+  const purgeKey = "enrichment_cache_purged_exact_vin_v1";
+  if (!_db.prepare("SELECT 1 FROM meta WHERE key = ?").get(purgeKey)) {
+    // Rows written by the old parser (page-wide regex, other cars' JSON-LD) can't be trusted
+    const conn = _db;
+    conn.transaction(() => {
+      const removed = conn.prepare("DELETE FROM enrichment_cache").run().changes;
+      conn.prepare("INSERT INTO meta (key, value) VALUES (?, ?)").run(purgeKey, JSON.stringify({ at: new Date().toISOString(), removed }));
+    })();
+  }
+
   return _db;
 }
 
@@ -776,21 +788,24 @@ export function saveEnrichment(vin: string, data: EnrichmentData): void {
   });
 }
 
-/** Apply enrichment cache: fill blanks in listings from cached enrichment data */
+/** SQL test for a blank or placeholder text column (mirrors isEmptyValue in rules.ts). */
+const blankSql = (col: string) =>
+  `(${col} IS NULL OR lower(trim(${col})) IN ('', 'unspecified', 'unknown', 'n/a', '?', '-'))`;
+
+/**
+ * Apply enrichment cache: fill only blank or zero fields in listings. Never
+ * writes listings.url. Callers run applyListingOverrides() right after, so
+ * manual edits always win.
+ */
 export function applyEnrichmentCache(): void {
   const db = getDb();
-
-  // Single bulk UPDATE using JOIN against enrichment_cache (replaces N+1 loop)
   db.exec(`
     UPDATE listings SET
       price = CASE WHEN listings.price = 0 AND e.price IS NOT NULL AND e.price > 0 THEN e.price ELSE listings.price END,
       mileage = CASE WHEN listings.mileage = 0 AND e.mileage IS NOT NULL AND e.mileage > 0 THEN e.mileage ELSE listings.mileage END,
-      interiorColor = CASE WHEN (listings.interiorColor = '' OR listings.interiorColor IS NULL) AND e.interiorColor IS NOT NULL AND e.interiorColor != '' THEN e.interiorColor ELSE listings.interiorColor END,
-      exteriorColor = CASE WHEN (listings.exteriorColor = '' OR listings.exteriorColor IS NULL) AND e.exteriorColor IS NOT NULL AND e.exteriorColor != '' THEN e.exteriorColor ELSE listings.exteriorColor END,
-      imageUrl = CASE WHEN (listings.imageUrl IS NULL OR listings.imageUrl = '') AND e.imageUrl IS NOT NULL AND e.imageUrl != '' THEN e.imageUrl ELSE listings.imageUrl END,
-      url = CASE
-        WHEN listings.vin NOT IN (SELECT vin FROM url_overrides) AND e.dealerUrl IS NOT NULL AND e.dealerUrl != '' THEN e.dealerUrl
-        ELSE listings.url END
+      interiorColor = CASE WHEN ${blankSql("listings.interiorColor")} AND NOT ${blankSql("e.interiorColor")} THEN e.interiorColor ELSE listings.interiorColor END,
+      exteriorColor = CASE WHEN ${blankSql("listings.exteriorColor")} AND NOT ${blankSql("e.exteriorColor")} THEN e.exteriorColor ELSE listings.exteriorColor END,
+      imageUrl = CASE WHEN (listings.imageUrl IS NULL OR listings.imageUrl = '') AND e.imageUrl IS NOT NULL AND e.imageUrl != '' THEN e.imageUrl ELSE listings.imageUrl END
     FROM enrichment_cache e
     WHERE listings.vin = e.vin
   `);
