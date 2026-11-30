@@ -1,4 +1,5 @@
 import type { RawListing } from "./scraper/types.ts";
+import { isEmptyValue } from "./rules.ts";
 
 /**
  * Compute a completeness score (0–14) for a listing.
@@ -14,15 +15,15 @@ export function computeCompleteness(
   if (raw.price > 0) score++;
   if (raw.mileage > 0) score++;
   if (raw.year > 0) score++;
-  if (raw.trim && raw.trim.trim() !== "") score++;
-  if (raw.exteriorColor && raw.exteriorColor.trim() !== "") score++;
-  if (raw.interiorColor && raw.interiorColor.trim() !== "") score++;
+  if (!isEmptyValue(raw.trim)) score++;
+  if (!isEmptyValue(raw.exteriorColor)) score++;
+  if (!isEmptyValue(raw.interiorColor)) score++;
   if (raw.seatCount !== null && raw.seatCount !== undefined) score++;
-  if (raw.dealerName && raw.dealerName.trim() !== "") score++;
-  if (raw.dealerLocation && raw.dealerLocation.trim() !== "") score++;
-  if (raw.imageUrl) score++;
+  if (!isEmptyValue(raw.dealerName)) score++;
+  if (!isEmptyValue(raw.dealerLocation)) score++;
+  if (!isEmptyValue(raw.imageUrl)) score++;
   if (raw.listedDate) score++;
-  if (raw.titleStatus) score++;
+  if (!isEmptyValue(raw.titleStatus)) score++;
   if (raw.accidentHistory && raw.accidentHistory !== "unknown") score++;
   if (urlVerified) score++;
 

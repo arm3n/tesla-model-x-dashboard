@@ -2,30 +2,7 @@ import type { Listing, RawListing, Source } from "./scraper/types.ts";
 import { checkHw4, getSeatCountFromVin, getTrimFromVin } from "./vin/hw4-check.ts";
 import { decodeOptionCodes } from "./vin/option-codes.ts";
 import { computeCompleteness } from "./completeness.ts";
-
-/**
- * Detect black interior variants. Catches:
- *   "Black", "All Black", "Ebony", "BLACK"
- *   "Black w/ Carbon Fiber", "Black W/Premium Seat Trim", "Black W"
- *   "Black Leather", "Black Leatherette"
- *   "Blk/Black", "Charcoal" (dark gray alias)
- * Keeps two-tones: "Black and White", "Black And White W/ Carbon Fibe"
- */
-function isBlackInterior(color: string): boolean {
-  const c = color.trim();
-  if (!c) return false;
-  const lower = c.toLowerCase();
-  // Two-tone with white — keep these
-  if (/black\s+(and|&)\s+white/i.test(c)) return false;
-  if (lower === 'white/black' || lower === 'white black') return false;
-  // Exact matches
-  if (/^(black|all black|ebony|charcoal)$/i.test(c)) return true;
-  // Starts with "black" (catches "Black W/...", "Black Leather", etc.)
-  if (/^black\b/i.test(c)) return true;
-  // "Blk/Black" and similar abbreviations
-  if (/\bblk\b/i.test(c)) return true;
-  return false;
-}
+import { isEmptyValue, isBadTitle, isBlackInterior, parsePrice, parseMileage } from "./rules.ts";
 
 function detectSeatCount(raw: RawListing): number | null {
   // VIN position 6 is the most reliable source (Tesla's NHTSA filing)
@@ -61,13 +38,29 @@ const SOURCE_PRIORITY: Record<Source, number> = {
   cargurus: 8,
 };
 
-const SALVAGE_PATTERNS = /\b(salvage|rebuilt|flood|lemon|junk|parts only|certificate of destruction|non-repairable)\b/i;
-
-function isBadTitle(status: string | null | undefined): boolean {
-  if (!status) return false;
-  return SALVAGE_PATTERNS.test(status) || status.toLowerCase() === "branded";
+/**
+ * Clean one raw listing before scoring and merging: placeholder text
+ * ("Unspecified", "?", "-") becomes "" (or null), price and mileage are parsed
+ * from text, and a price under 1000 becomes 0.
+ */
+function cleanRaw(raw: RawListing): RawListing {
+  const text = (v: unknown): string => (typeof v === "string" && !isEmptyValue(v) ? v.trim() : "");
+  const year = typeof raw.year === "number" ? raw.year : parseInt(String(raw.year ?? ""), 10) || 0;
+  return {
+    ...raw,
+    price: parsePrice(raw.price),
+    mileage: parseMileage(raw.mileage),
+    year,
+    trim: text(raw.trim),
+    exteriorColor: text(raw.exteriorColor),
+    interiorColor: text(raw.interiorColor),
+    dealerName: text(raw.dealerName),
+    dealerLocation: text(raw.dealerLocation),
+    imageUrl: text(raw.imageUrl) || null,
+    titleStatus: text(raw.titleStatus) || null,
+    accidentHistory: raw.accidentHistory && !isEmptyValue(raw.accidentHistory) ? raw.accidentHistory : "unknown",
+  };
 }
-
 export async function normalize(
   rawListings: RawListing[],
   existingListings?: Map<string, Listing>
@@ -81,7 +74,8 @@ export async function normalize(
 
   // Deduplicate by VIN — prefer most complete data, merge fields
   const byVin = new Map<string, RawListing[]>();
-  for (const raw of rawListings) {
+  for (const original of rawListings) {
+    const raw = cleanRaw(original);
     const vin = raw.vin.toUpperCase();
     if (!byVin.has(vin)) byVin.set(vin, []);
     byVin.get(vin)!.push(raw);
@@ -111,6 +105,8 @@ export async function normalize(
     let interiorColor = primary.interiorColor;
     let exteriorColor = primary.exteriorColor;
     let imageUrl = primary.imageUrl;
+    let price = primary.price;
+    let mileage = primary.mileage;
     let titleStatus = primary.titleStatus ?? null;
     let accidentHistory = primary.accidentHistory ?? "unknown";
 
@@ -119,11 +115,18 @@ export async function normalize(
       if (!interiorColor) interiorColor = alt.interiorColor;
       if (!exteriorColor) exteriorColor = alt.exteriorColor;
       if (!imageUrl) imageUrl = alt.imageUrl;
+      if (!price) price = alt.price;
+      if (!mileage) mileage = alt.mileage;
       if (!titleStatus && alt.titleStatus) titleStatus = alt.titleStatus;
       if (accidentHistory === "unknown" && alt.accidentHistory && alt.accidentHistory !== "unknown") {
         accidentHistory = alt.accidentHistory;
       }
     }
+
+    // Adverse data wins: any source's bad title or reported accident
+    const badTitle = sorted.find((r) => isBadTitle(r.titleStatus))?.titleStatus;
+    if (badTitle && !isBadTitle(titleStatus)) titleStatus = badTitle;
+    if (sorted.some((r) => r.accidentHistory === "accident")) accidentHistory = "accident";
 
     // Try option codes for color enrichment
     if (primary.optionCodes?.length) {
@@ -152,7 +155,6 @@ export async function normalize(
     const num = (v: unknown): number =>
       typeof v === "number" ? v
         : typeof v === "string" ? parseInt(v.replace(/[^0-9]/g, ""), 10) || 0
-        : v && typeof v === "object" && "value" in v ? num((v as any).value)
         : 0;
     const str = (v: unknown): string =>
       typeof v === "string" ? v
@@ -169,8 +171,8 @@ export async function normalize(
       vin,
       source: primary.source,
       url: str(primary.url),
-      price: num(primary.price),
-      mileage: num(primary.mileage),
+      price,
+      mileage,
       year: num(primary.year),
       trim: vinTrim ?? str(primary.trim),
       exteriorColor,
