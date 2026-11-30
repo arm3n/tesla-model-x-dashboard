@@ -389,6 +389,7 @@
     .log-row .log-ok { color: #3fb950; }
     .log-row .log-err { color: #f85149; }
     .log-row .log-zero { color: #484f58; }
+    .log-row .log-warn { color: #d29922; }
     .log-row .log-num { color: #c9d1d9; text-align: right; }
     .log-row .log-dur { color: #8b949e; text-align: right; }
     .log-row .log-error-msg { color: #f85149; font-size: 10px; word-break: break-all; }
@@ -494,6 +495,10 @@
     }
 
     .listing-link:hover { text-decoration: underline; }
+    .listing-link.dealer { color: #bc8cff; margin-left: 6px; }
+    .flash-msg { font-size: 12px; color: #8b949e; }
+    .flash-msg.error { color: #f85149; }
+    .stale-note { color: #d29922; }
 
     .spinner {
       display: inline-block;
@@ -529,6 +534,7 @@
       <button class="btn" id="reenrichBtn" onclick="reenrichSelected()" disabled>Re-enrich (0)</button>
       <button class="btn btn-primary" id="refreshBtn" onclick="doRefresh()">Refresh Now</button>
       <span id="lastUpdate" class="toggle-label"></span>
+      <span id="flashMsg" class="flash-msg" role="status"></span>
     </div>
   </div>
   <div class="stats-bar" id="statsBar">
@@ -537,6 +543,7 @@
     <div class="stat">Price Range: <span class="stat-value" id="statRange">--</span></div>
     <div class="stat">HW4 Confirmed: <span class="stat-value" id="statConfirmed">0</span></div>
     <div class="stat">Favorites: <span class="stat-value" id="statFavorites">0</span></div>
+    <div class="stat stale-note" id="statStaleWrap" style="display:none"><span id="statStale"></span></div>
     <div class="stat" id="statSourcesWrap">Sources: <span id="statSources">loading...</span></div>
   </div>
   <div class="progress-panel" id="progressPanel">
@@ -611,7 +618,7 @@
       <div class="edit-grid">
         <label class="edit-field"><span>Price</span><input type="number" id="editPrice" min="0" /></label>
         <label class="edit-field"><span>Mileage</span><input type="number" id="editMileage" min="0" /></label>
-        <label class="edit-field"><span>Year</span><input type="number" id="editYear" min="2020" max="2026" /></label>
+        <label class="edit-field"><span>Year</span><input type="number" id="editYear" min="2020" max="2028" /></label>
         <label class="edit-field"><span>Ext. Color</span><input type="text" id="editExtColor" /></label>
         <label class="edit-field"><span>Int. Color</span><input type="text" id="editIntColor" /></label>
         <label class="edit-field">
@@ -635,6 +642,7 @@
         </label>
         <label class="edit-field"><span>Dealer Name</span><input type="text" id="editDealer" /></label>
         <label class="edit-field" style="grid-column: 1 / -1;"><span>Dealer Location</span><input type="text" id="editLocation" /></label>
+        <label class="edit-field" style="grid-column: 1 / -1;"><span>Photo URL (empty = no photo)</span><input type="url" id="editImage" placeholder="https://..." /></label>
       </div>
       <div class="exclude-modal-buttons">
         <button class="btn" id="editResetBtn" style="margin-right:auto;border-color:#d29922;color:#d29922;display:none;" onclick="resetListingOverrides()">Reset Overrides</button>
@@ -653,6 +661,44 @@
     let autoRefreshTimer = null;
     let sseSource = null;
     let currentOpType = 'Refresh'; // tracks current operation for completion message
+    let sseReady = null;
+
+    /** Escape text for HTML content and quoted attributes. */
+    function escapeHtml(v) {
+      return String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+
+    /** The URL if it is absolute http(s), otherwise null. */
+    function safeHttpUrl(v) {
+      if (typeof v !== 'string' || !v.trim()) return null;
+      try {
+        const u = new URL(v.trim());
+        return u.protocol === 'http:' || u.protocol === 'https:' ? u.href : null;
+      } catch { return null; }
+    }
+
+    let flashTimer = null;
+    function flash(msg, isError = false) {
+      const el = document.getElementById('flashMsg');
+      el.textContent = msg;
+      el.classList.toggle('error', isError);
+      if (flashTimer) clearTimeout(flashTimer);
+      flashTimer = setTimeout(() => { el.textContent = ''; }, 8000);
+    }
+
+    async function readJson(res) {
+      try { return await res.json(); } catch { return {}; }
+    }
+
+    function shortDate(v) {
+      if (!v) return '--';
+      const d = new Date(v);
+      if (isNaN(d)) return '--';
+      if (d.toDateString() === new Date().toDateString()) {
+        return d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+      }
+      return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+    }
 
     const currencyFmt = new Intl.NumberFormat('en-US', {
       style: 'currency', currency: 'USD', maximumFractionDigits: 0
@@ -695,7 +741,7 @@
         filter: false,
         cellRenderer: (p) => {
           const isFav = p.value;
-          return `<button class="star-btn ${isFav ? 'active' : ''}" onclick="toggleFavorite('${p.data.vin}', ${!isFav})">${isFav ? '\u2605' : '\u2606'}</button>`;
+          return `<button class="star-btn ${isFav ? 'active' : ''}" data-action="favorite" data-vin="${escapeHtml(p.data.vin)}">${isFav ? '\u2605' : '\u2606'}</button>`;
         }
       },
       {
@@ -705,8 +751,9 @@
         sortable: false,
         filter: false,
         cellRenderer: (params) => {
-          if (!params.value) return '';
-          return `<img class="thumb" src="${params.value}" loading="lazy" onerror="this.style.display='none'">`;
+          const src = safeHttpUrl(params.value);
+          if (!src) return '';
+          return `<img class="thumb" src="${escapeHtml(src)}" loading="lazy" onerror="this.style.display='none'">`;
         }
       },
       { headerName: 'Year', field: 'year', width: 80, filter: 'agNumberColumnFilter' },
@@ -756,7 +803,7 @@
         headerName: 'HW4',
         field: 'hw4Status',
         width: 110,
-        filter: 'agSetColumnFilter',
+        filter: 'agTextColumnFilter',
         cellRenderer: (p) => {
           const cls = {
             confirmed: 'badge-confirmed',
@@ -765,52 +812,52 @@
             'ask dealer': 'badge-ask-dealer',
             no: 'badge-unknown'
           }[p.value] || 'badge-unknown';
-          return `<span class="badge badge-clickable ${cls}" onclick="cycleHw4('${p.data.vin}', '${p.value}')" title="Click to change">${p.value || '?'}</span>`;
+          return `<span class="badge badge-clickable ${cls}" data-action="hw4" data-vin="${escapeHtml(p.data.vin)}" title="Click to change">${escapeHtml(p.value || '?')}</span>`;
         }
       },
       {
         headerName: 'Title',
         field: 'titleStatus',
         width: 100,
-        filter: 'agSetColumnFilter',
+        filter: 'agTextColumnFilter',
         cellRenderer: (p) => {
           if (!p.value) return '<span class="badge badge-unknown">N/A</span>';
-          const v = p.value.toLowerCase();
+          const v = String(p.value).toLowerCase();
           if (v === 'clean') return '<span class="badge badge-clean">Clean</span>';
-          if (v === 'salvage' || v === 'rebuilt' || v === 'flood' || v === 'lemon') return `<span class="badge badge-salvage">${p.value}</span>`;
+          if (v === 'salvage' || v === 'rebuilt' || v === 'flood' || v === 'lemon') return `<span class="badge badge-salvage">${escapeHtml(p.value)}</span>`;
           if (v === 'branded') return '<span class="badge badge-branded">Branded</span>';
-          return `<span class="badge badge-unknown">${p.value}</span>`;
+          return `<span class="badge badge-unknown">${escapeHtml(p.value)}</span>`;
         }
       },
       {
         headerName: 'Accidents',
         field: 'accidentHistory',
         width: 105,
-        filter: 'agSetColumnFilter',
+        filter: 'agTextColumnFilter',
         cellRenderer: (p) => {
           if (!p.value || p.value === 'unknown') return '<span class="badge badge-unknown">Unknown</span>';
           if (p.value === 'clean') return '<span class="badge badge-clean">None</span>';
           if (p.value === 'accident') return '<span class="badge badge-accident">Accident</span>';
-          return `<span class="badge badge-unknown">${p.value}</span>`;
+          return `<span class="badge badge-unknown">${escapeHtml(p.value)}</span>`;
         }
       },
       { headerName: 'Dealer', field: 'dealerName', width: 160, filter: 'agTextColumnFilter' },
       { headerName: 'Location', field: 'dealerLocation', width: 140, filter: 'agTextColumnFilter' },
-      { headerName: 'Source', field: 'source', width: 100, filter: 'agSetColumnFilter' },
+      { headerName: 'Source', field: 'source', width: 100, filter: 'agTextColumnFilter' },
       {
         headerName: 'Found',
         field: 'firstSeen',
         width: 110,
         filter: 'agDateColumnFilter',
-        valueFormatter: (p) => {
-          if (!p.value) return '--';
-          const d = new Date(p.value);
-          const today = new Date().toDateString();
-          if (d.toDateString() === today) {
-            return d.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
-          }
-          return d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-        },
+        valueFormatter: (p) => shortDate(p.value),
+        comparator: (a, b) => new Date(a) - new Date(b)
+      },
+      {
+        headerName: 'Last seen',
+        field: 'lastSeen',
+        width: 110,
+        filter: 'agDateColumnFilter',
+        valueFormatter: (p) => shortDate(p.value),
         comparator: (a, b) => new Date(a) - new Date(b)
       },
       {
@@ -820,16 +867,18 @@
         filter: 'agTextColumnFilter',
         cellRenderer: (p) => {
           const sold = p.data?.possiblySold;
+          const vin = escapeHtml(p.value || '');
           if (sold) {
-            return `${p.value} <span class="badge badge-possibly-sold" title="Not found on source or dealer site since ${new Date(sold).toLocaleDateString()}">SOLD?</span>`;
+            const note = `Not in ${p.data?.source || 'source'} results on ${new Date(sold).toLocaleDateString()}`;
+            return `${vin} <span class="badge badge-possibly-sold" title="${escapeHtml(note)}">SOLD?</span>`;
           }
-          return p.value || '';
+          return vin;
         }
       },
       {
         headerName: 'Link',
         field: 'url',
-        width: 110,
+        width: 150,
         sortable: false,
         filter: false,
         cellRenderer: (p) => {
@@ -837,8 +886,13 @@
           const hasOverride = urlOverrides.has(vin);
           const editCls = hasOverride ? 'btn-edit-link has-override' : 'btn-edit-link';
           const editTitle = hasOverride ? 'URL overridden — click to edit' : 'Edit link';
-          const link = p.value ? `<a class="listing-link" href="${p.value}" target="_blank" rel="noopener">View</a>` : '';
-          return `${link} <button class="${editCls}" title="${editTitle}" onclick="openUrlModal('${vin}', '${escAttr(p.value || '')}')">&#9998;</button>`;
+          const href = safeHttpUrl(p.value);
+          const link = href ? `<a class="listing-link" href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer">View</a>` : '';
+          const dealerHref = safeHttpUrl(p.data?._enriched?.dealerUrl);
+          const dealer = dealerHref && dealerHref !== href
+            ? `<a class="listing-link dealer" href="${escapeHtml(dealerHref)}" target="_blank" rel="noopener noreferrer" title="Dealer page found by enrichment">Dealer</a>`
+            : '';
+          return `${link}${dealer} <button class="${editCls}" title="${editTitle}" data-action="url" data-vin="${escapeHtml(vin)}">&#9998;</button>`;
         }
       },
       {
@@ -851,7 +905,8 @@
         cellRenderer: (p) => {
           const hasOverride = listingOverrides.has(p.value);
           const editCls = hasOverride ? 'btn-edit-row has-override' : 'btn-edit-row';
-          return `<button class="${editCls}" onclick="openEditModal('${p.value}')" title="Edit fields">Edit</button> <button class="btn-exclude" onclick="openExcludeModal('${p.value}')">Exclude</button>`;
+          const vin = escapeHtml(p.value);
+          return `<button class="${editCls}" data-action="edit" data-vin="${vin}" title="Edit fields">Edit</button> <button class="btn-exclude" data-action="exclude" data-vin="${vin}">Exclude</button>`;
         }
       }
     ];
@@ -902,6 +957,17 @@
       }, 500);
     }
 
+    /** Saved filters minus set-filter entries (those columns now use text filters). */
+    function cleanFilterModel(model) {
+      const out = {};
+      try {
+        for (const [k, v] of Object.entries(model || {})) {
+          if (v && typeof v === 'object' && v.filterType !== 'set') out[k] = v;
+        }
+      } catch { return {}; }
+      return out;
+    }
+
     function restorePreLoadState() {
       if (!gridApi || !_savedState) return;
       try {
@@ -909,7 +975,7 @@
           document.getElementById('showAll').checked = _savedState.showAll;
         }
         if (_savedState.pageSize) {
-          gridApi.paginationSetPageSize(_savedState.pageSize);
+          gridApi.setGridOption('paginationPageSize', _savedState.pageSize);
         }
         if (_savedState.columnState) {
           gridApi.applyColumnState({ state: _savedState.columnState, applyOrder: true });
@@ -954,6 +1020,15 @@
         if (params.data?.isFavorite) return 'row-favorite';
         return '';
       },
+      // Favorites stay on top, in the current sort order
+      postSortRows: (params) => {
+        const nodes = params.nodes;
+        const favs = nodes.filter((n) => n.data?.isFavorite);
+        if (favs.length === 0 || favs.length === nodes.length) return;
+        const rest = nodes.filter((n) => !n.data?.isFavorite);
+        nodes.length = 0;
+        nodes.push(...favs, ...rest);
+      },
       onSelectionChanged: updateSelectionButtons,
       onFilterChanged: saveState,
       onSortChanged: saveState,
@@ -966,10 +1041,9 @@
           loadListings().then(() => {
             // Apply filter model AFTER data loads to avoid AG Grid v35 race condition
             // (setGridOption('rowData') can reset filters applied to an empty grid)
-            const restoredFilter = (_savedState?.filterModel && Object.keys(_savedState.filterModel).length > 0)
-              ? _savedState.filterModel : {};
+            let restoredFilter = cleanFilterModel(_savedState?.filterModel);
             if (Object.keys(restoredFilter).length > 0) {
-              gridApi.setFilterModel(restoredFilter);
+              try { gridApi.setFilterModel(restoredFilter); } catch { restoredFilter = {}; }
             }
             // Force-save using the KNOWN correct filter (not gridApi.getFilterModel()
             // because setFilterModel() is async in AG Grid v35 and hasn't settled yet)
@@ -991,6 +1065,28 @@
     };
 
     gridApi = agGrid.createGrid(gridDiv, gridOptions);
+
+    // Row buttons: one delegated listener reads data-action and data-vin
+    gridDiv.addEventListener('click', (e) => {
+      const el = e.target.closest('[data-action]');
+      if (!el || !gridDiv.contains(el)) return;
+      const vin = el.dataset.vin;
+      if (!vin) return;
+      const row = gridApi.getRowNode(vin)?.data;
+      switch (el.dataset.action) {
+        case 'favorite': toggleFavorite(vin, !row?.isFavorite); break;
+        case 'hw4': cycleHw4(vin, row?.hw4Status); break;
+        case 'url': openUrlModal(vin, row?.url || ''); break;
+        case 'edit': openEditModal(vin); break;
+        case 'exclude': openExcludeModal(vin); break;
+      }
+    });
+
+    function gridRows() {
+      const rows = [];
+      gridApi.forEachNode((n) => { if (n.data) rows.push(n.data); });
+      return rows;
+    }
 
     // --- Progress panel ---
 
@@ -1023,14 +1119,22 @@
 
     // --- SSE for live progress ---
 
+    /**
+     * Open the progress stream. Resolves once the server's init event arrives
+     * (or after 2 s), so a job started afterwards cannot finish unseen.
+     */
     function connectSSE() {
-      if (sseSource) return;
+      if (sseSource) return sseReady || Promise.resolve();
       sseSource = new EventSource('/api/refresh/stream');
       let hasError = false;
+      let markReady;
+      sseReady = new Promise((resolve) => { markReady = resolve; });
+      const readyTimer = setTimeout(() => markReady(), 2000);
 
       sseSource.addEventListener('init', (e) => {
-        const data = JSON.parse(e.data);
-        renderScraperTable(data.scrapers);
+        clearTimeout(readyTimer);
+        markReady();
+        try { renderScraperTable(JSON.parse(e.data).scrapers); } catch {}
       });
 
       sseSource.addEventListener('progress', (e) => {
@@ -1049,9 +1153,7 @@
       });
 
       sseSource.addEventListener('done', (e) => {
-        const btn = document.getElementById('refreshBtn');
-        btn.disabled = false;
-        btn.textContent = 'Refresh Now';
+        resetRefreshButton();
         document.getElementById('progressSpinner').style.display = 'none';
 
         const allProgress = document.getElementById('progressLog');
@@ -1068,14 +1170,18 @@
 
       sseSource.onerror = () => {
         // Connection lost — close and let user retry
+        clearTimeout(readyTimer);
+        markReady();
         disconnectSSE();
       };
+      return sseReady;
     }
 
     function disconnectSSE() {
       if (sseSource) {
         sseSource.close();
         sseSource = null;
+        sseReady = null;
         connectSSE._scrapers = null;
       }
     }
@@ -1153,13 +1259,61 @@
       const params = showAll ? '?all=true' : '';
       try {
         const res = await fetch('/api/listings' + params);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
         const data = await res.json();
         gridApi.setGridOption('rowData', data.listings);
+        // Some cells render from more than their own field (enrichment, overrides)
+        gridApi.refreshCells({ force: true });
         updateStats(data.listings);
+        const stale = data.staleCount;
+        document.getElementById('statStaleWrap').style.display = typeof stale === 'number' && stale > 0 ? '' : 'none';
+        document.getElementById('statStale').textContent = `${stale} hidden: not seen in 14 days`;
         document.getElementById('lastUpdate').textContent =
           'Updated: ' + new Date(data.timestamp).toLocaleTimeString();
       } catch (err) {
         console.error('Failed to load listings:', err);
+        flash('Failed to load listings', true);
+      }
+    }
+
+    function resetRefreshButton() {
+      const btn = document.getElementById('refreshBtn');
+      btn.disabled = false;
+      btn.textContent = 'Refresh Now';
+    }
+
+    /**
+     * Start a server job and follow it on the progress stream. The stream is
+     * open before the POST, so a job that finishes first still resets the UI.
+     */
+    async function runJob({ url, body, opType, busyText, title }) {
+      const btn = document.getElementById('refreshBtn');
+      btn.disabled = true;
+      btn.innerHTML = '<span class="spinner"></span>' + escapeHtml(busyText);
+      currentOpType = opType;
+      showProgress();
+      if (title) document.getElementById('progressTitle').textContent = title;
+
+      const fail = (msg) => {
+        disconnectSSE();
+        addProgressLine(msg, 'error');
+        document.getElementById('progressSpinner').style.display = 'none';
+        resetRefreshButton();
+        hideProgress(5000);
+      };
+
+      try {
+        await connectSSE();
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        });
+        const data = await readJson(res);
+        if (data.inProgress) return fail('Another refresh is already running — please wait for it to finish.');
+        if (!res.ok || !data.success) return fail('Failed to start: ' + (data.error || 'HTTP ' + res.status));
+      } catch (err) {
+        fail('Network error: ' + err.message);
       }
     }
 
@@ -1169,34 +1323,7 @@
       const vins = selected.map(r => ({ vin: r.vin, year: r.year, source: r.source }));
       gridApi.deselectAll();
       updateSelectionButtons();
-
-      const btn = document.getElementById('refreshBtn');
-      btn.disabled = true;
-      btn.innerHTML = '<span class="spinner"></span>Re-scraping...';
-      currentOpType = 'Re-scrape';
-      showProgress();
-
-      try {
-        const res = await fetch('/api/refresh', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ vins }),
-        });
-        const data = await res.json();
-        if (!data.success) {
-          addProgressLine('Failed: ' + (data.error || 'Unknown'), 'error');
-          btn.disabled = false;
-          btn.textContent = 'Refresh Now';
-          hideProgress(5000);
-          return;
-        }
-        connectSSE();
-      } catch (err) {
-        addProgressLine('Network error: ' + err.message, 'error');
-        btn.disabled = false;
-        btn.textContent = 'Refresh Now';
-        hideProgress(5000);
-      }
+      await runJob({ url: '/api/refresh', body: { vins }, opType: 'Re-scrape', busyText: 'Re-scraping...' });
     }
 
     async function reenrichSelected() {
@@ -1205,35 +1332,7 @@
       const vins = selected.map(r => r.vin);
       gridApi.deselectAll();
       updateSelectionButtons();
-
-      const btn = document.getElementById('refreshBtn');
-      btn.disabled = true;
-      btn.innerHTML = '<span class="spinner"></span>Enriching...';
-      currentOpType = 'Enrichment';
-      showProgress();
-      document.getElementById('progressTitle').textContent = `Enriching ${vins.length} VINs...`;
-
-      try {
-        const res = await fetch('/api/enrich-vins', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ vins }),
-        });
-        const data = await res.json();
-        if (!data.success) {
-          addProgressLine('Failed: ' + (data.error || 'Unknown'), 'error');
-          btn.disabled = false;
-          btn.textContent = 'Refresh Now';
-          hideProgress(5000);
-          return;
-        }
-        connectSSE();
-      } catch (err) {
-        addProgressLine('Network error: ' + err.message, 'error');
-        btn.disabled = false;
-        btn.textContent = 'Refresh Now';
-        hideProgress(5000);
-      }
+      await runJob({ url: '/api/enrich-vins', body: { vins }, opType: 'Enrichment', busyText: 'Enriching...', title: `Enriching ${vins.length} VINs...` });
     }
 
     const ALL_SOURCES = ["marketcheck", "auto.dev", "autotrader", "tesla", "truecar", "edmunds", "ebay", "cars.com", "cargurus"];
@@ -1255,9 +1354,9 @@
         const count = lastSourceCounts[s] || 0;
         const info = count > 0 ? `${count} last run` : 'no data';
         return `<label class="source-checkbox checked">
-          <input type="checkbox" value="${s}" checked onchange="this.parentElement.classList.toggle('checked', this.checked)">
-          <span class="src-label">${s}</span>
-          <span class="src-info">${info}</span>
+          <input type="checkbox" value="${escapeHtml(s)}" checked onchange="this.parentElement.classList.toggle('checked', this.checked)">
+          <span class="src-label">${escapeHtml(s)}</span>
+          <span class="src-info">${escapeHtml(info)}</span>
         </label>`;
       }).join('');
 
@@ -1281,41 +1380,8 @@
       closeRefreshModal();
 
       if (sources.length === 0) return;
-
-      const btn = document.getElementById('refreshBtn');
-      btn.disabled = true;
-      btn.innerHTML = '<span class="spinner"></span>Refreshing...';
-      currentOpType = 'Refresh';
-      showProgress();
-
-      try {
-        const body = sources.length === ALL_SOURCES.length ? {} : { sources };
-        const res = await fetch('/api/refresh', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body),
-        });
-        const data = await res.json();
-        if (data.inProgress) {
-          addProgressLine('Another refresh is already running — please wait for it to finish.', 'error');
-          btn.disabled = false;
-          btn.textContent = 'Refresh Now';
-          hideProgress(5000);
-          return;
-        } else if (!data.success) {
-          addProgressLine('Failed to start refresh: ' + (data.error || 'Unknown'), 'error');
-          btn.disabled = false;
-          btn.textContent = 'Refresh Now';
-          hideProgress(5000);
-          return;
-        }
-        connectSSE();
-      } catch (err) {
-        addProgressLine('Network error: ' + err.message, 'error');
-        btn.disabled = false;
-        btn.textContent = 'Refresh Now';
-        hideProgress(5000);
-      }
+      const body = sources.length === ALL_SOURCES.length ? {} : { sources };
+      await runJob({ url: '/api/refresh', body, opType: 'Refresh', busyText: 'Refreshing...' });
     }
 
     document.getElementById('showAll').addEventListener('change', () => {
@@ -1344,11 +1410,12 @@
       if (!excludeTargetVin) return;
       const reason = document.getElementById('excludeReason').value.trim();
       try {
-        await fetch('/api/exclude', {
+        const res = await fetch('/api/exclude', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ vin: excludeTargetVin, reason })
         });
+        if (!res.ok) { flash('Exclude failed: ' + ((await readJson(res)).error || 'HTTP ' + res.status), true); return; }
         closeExcludeModal();
         loadListings();
         loadExcluded();
@@ -1379,10 +1446,10 @@
 
         list.innerHTML = data.excluded.map(e => `
           <div class="excluded-item">
-            <span class="vin">${e.vin}</span>
-            <span class="reason">${e.reason || '(no reason)'}</span>
-            <span class="date">${new Date(e.excludedAt).toLocaleDateString()}</span>
-            <button class="btn-restore" onclick="restoreVin('${e.vin}')">Restore</button>
+            <span class="vin">${escapeHtml(e.vin)}</span>
+            <span class="reason">${escapeHtml(e.reason || '(no reason)')}</span>
+            <span class="date">${escapeHtml(new Date(e.excludedAt).toLocaleDateString())}</span>
+            <button class="btn-restore" data-action="restore" data-vin="${escapeHtml(e.vin)}">Restore</button>
           </div>
         `).join('');
       } catch (err) {
@@ -1390,13 +1457,19 @@
       }
     }
 
+    document.getElementById('excludedList').addEventListener('click', (e) => {
+      const el = e.target.closest('[data-action="restore"]');
+      if (el?.dataset.vin) restoreVin(el.dataset.vin);
+    });
+
     async function restoreVin(vin) {
       try {
-        await fetch('/api/exclude', {
+        const res = await fetch('/api/exclude', {
           method: 'DELETE',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ vin })
         });
+        if (!res.ok) { flash('Restore failed: ' + ((await readJson(res)).error || 'HTTP ' + res.status), true); return; }
         loadListings();
         loadExcluded();
       } catch (err) {
@@ -1409,22 +1482,26 @@
     async function cycleHw4(vin, currentStatus) {
       const idx = HW4_CYCLE.indexOf(currentStatus);
       const next = HW4_CYCLE[(idx + 1) % HW4_CYCLE.length];
+      const rowNode = gridApi.getRowNode(vin);
+      if (rowNode) rowNode.setDataValue('hw4Status', next);
+      let ok = false;
       try {
-        await fetch('/api/hw4', {
+        const res = await fetch('/api/hw4', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ vin, hw4Status: next })
         });
-        // Update the row in-place without full reload
-        const rowNode = gridApi.getRowNode(vin);
-        if (rowNode) {
-          rowNode.setDataValue('hw4Status', next);
-        } else {
-          loadListings();
-        }
+        ok = res.ok;
+        if (!ok) flash('HW4 update failed: ' + ((await readJson(res)).error || 'HTTP ' + res.status), true);
       } catch (err) {
-        console.error('Failed to update HW4:', err);
+        flash('HW4 update failed: ' + err.message, true);
       }
+      if (!ok) {
+        if (rowNode) rowNode.setDataValue('hw4Status', currentStatus);
+        return;
+      }
+      if (rowNode) updateStats(gridRows());
+      else loadListings();
     }
 
     // --- URL override ---
@@ -1456,47 +1533,50 @@
     }
 
     async function confirmUrlOverride() {
-      if (!urlModalVin) return;
+      const vin = urlModalVin;
+      if (!vin) return;
       const url = document.getElementById('urlModalInput').value.trim();
       if (!url) return;
+      if (!safeHttpUrl(url)) { flash('The link must start with http:// or https://', true); return; }
       try {
-        await fetch('/api/url-override', {
+        const res = await fetch('/api/url-override', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ vin: urlModalVin, url })
+          body: JSON.stringify({ vin, url })
         });
-        urlOverrides.set(urlModalVin, url);
+        if (!res.ok) { flash('Link not saved: ' + ((await readJson(res)).error || 'HTTP ' + res.status), true); return; }
+        urlOverrides.set(vin, url);
         closeUrlModal();
-        // Update the row in-place
-        const rowNode = gridApi.getRowNode(urlModalVin);
+        const rowNode = gridApi.getRowNode(vin);
         if (rowNode) {
           rowNode.setDataValue('url', url);
+          gridApi.refreshCells({ rowNodes: [rowNode], columns: ['url'], force: true });
         } else {
           loadListings();
         }
       } catch (err) {
-        console.error('Failed to save URL override:', err);
+        flash('Link not saved: ' + err.message, true);
       }
     }
 
     async function resetUrlOverride() {
-      if (!urlModalVin) return;
+      const vin = urlModalVin;
+      if (!vin) return;
       try {
-        await fetch('/api/url-override', {
+        const res = await fetch('/api/url-override', {
           method: 'DELETE',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ vin: urlModalVin })
+          body: JSON.stringify({ vin })
         });
-        urlOverrides.delete(urlModalVin);
+        const data = await readJson(res);
+        if (!res.ok) { flash('Reset failed: ' + (data.error || 'HTTP ' + res.status), true); return; }
+        urlOverrides.delete(vin);
         closeUrlModal();
-        loadListings(); // full reload to get the original scraped URL back
+        if (data.message) flash(data.message);
+        loadListings();
       } catch (err) {
-        console.error('Failed to remove URL override:', err);
+        flash('Reset failed: ' + err.message, true);
       }
-    }
-
-    function escAttr(s) {
-      return s.replace(/'/g, "\\'").replace(/"/g, '&quot;');
     }
 
     // --- Listing field edit ---
@@ -1530,6 +1610,7 @@
       document.getElementById('editAccidents').value = d.accidentHistory || 'unknown';
       document.getElementById('editDealer').value = d.dealerName || '';
       document.getElementById('editLocation').value = d.dealerLocation || '';
+      document.getElementById('editImage').value = d.imageUrl || '';
 
       // Highlight overridden fields
       const override = listingOverrides.get(vin);
@@ -1539,6 +1620,7 @@
         exteriorColor: 'editExtColor', interiorColor: 'editIntColor',
         titleStatus: 'editTitle', accidentHistory: 'editAccidents',
         dealerName: 'editDealer', dealerLocation: 'editLocation',
+        imageUrl: 'editImage',
       };
       for (const [field, elId] of Object.entries(fieldMap)) {
         const el = document.getElementById(elId);
@@ -1569,6 +1651,8 @@
       const accidents = document.getElementById('editAccidents').value;
       const dealer = document.getElementById('editDealer').value.trim();
       const location = document.getElementById('editLocation').value.trim();
+      const imageUrl = document.getElementById('editImage').value.trim();
+      if (imageUrl && !safeHttpUrl(imageUrl)) { flash('The photo URL must start with http:// or https://', true); return; }
 
       if (!isNaN(price) && price !== editOriginalData.price) fields.price = price;
       if (!isNaN(mileage) && mileage !== editOriginalData.mileage) fields.mileage = mileage;
@@ -1579,6 +1663,7 @@
       if (accidents !== (editOriginalData.accidentHistory || 'unknown')) fields.accidentHistory = accidents;
       if (dealer !== (editOriginalData.dealerName || '')) fields.dealerName = dealer;
       if (location !== (editOriginalData.dealerLocation || '')) fields.dealerLocation = location;
+      if (imageUrl !== (editOriginalData.imageUrl || '')) fields.imageUrl = imageUrl || null;
 
       if (Object.keys(fields).length === 0) {
         closeEditModal();
@@ -1586,11 +1671,12 @@
       }
 
       try {
-        await fetch('/api/listing', {
+        const res = await fetch('/api/listing', {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ vin: editModalVin, fields })
         });
+        if (!res.ok) { flash('Edit not saved: ' + ((await readJson(res)).error || 'HTTP ' + res.status), true); return; }
 
         // Update row in-place
         const rowNode = gridApi.getRowNode(editModalVin);
@@ -1606,50 +1692,56 @@
         listingOverrides.set(editModalVin, { vin: editModalVin, fields: merged, updatedAt: new Date().toISOString() });
 
         // Refresh the actions cell to show the override indicator
-        if (rowNode) gridApi.refreshCells({ rowNodes: [rowNode], columns: ['actions'] });
+        if (rowNode) gridApi.refreshCells({ rowNodes: [rowNode], columns: ['actions'], force: true });
+        updateStats(gridRows());
 
         closeEditModal();
       } catch (err) {
-        console.error('Failed to save edit:', err);
+        flash('Edit not saved: ' + err.message, true);
       }
     }
 
     async function resetListingOverrides() {
-      if (!editModalVin) return;
+      const vin = editModalVin;
+      if (!vin) return;
       try {
-        await fetch('/api/listing-overrides', {
+        const res = await fetch('/api/listing-overrides', {
           method: 'DELETE',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ vin: editModalVin })
+          body: JSON.stringify({ vin })
         });
-        listingOverrides.delete(editModalVin);
+        const data = await readJson(res);
+        if (!res.ok) { flash('Reset failed: ' + (data.error || 'HTTP ' + res.status), true); return; }
+        listingOverrides.delete(vin);
         closeEditModal();
+        if (data.message) flash(data.message);
         loadListings(); // full reload to get original scraped values
       } catch (err) {
-        console.error('Failed to reset overrides:', err);
+        flash('Reset failed: ' + err.message, true);
       }
     }
 
     // --- Favorites ---
 
     async function toggleFavorite(vin, shouldFavorite) {
+      const rowNode = gridApi.getRowNode(vin);
+      const setFav = (v) => {
+        if (!rowNode) return;
+        rowNode.setData({ ...rowNode.data, isFavorite: v });
+        gridApi.redrawRows({ rowNodes: [rowNode] });
+      };
+      setFav(shouldFavorite);
       try {
-        if (shouldFavorite) {
-          await fetch('/api/favorite', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ vin })
-          });
-        } else {
-          await fetch('/api/favorite', {
-            method: 'DELETE',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ vin })
-          });
-        }
+        const res = await fetch('/api/favorite', {
+          method: shouldFavorite ? 'POST' : 'DELETE',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ vin })
+        });
+        if (!res.ok) throw new Error((await readJson(res)).error || 'HTTP ' + res.status);
         loadListings();
       } catch (err) {
-        console.error('Failed to toggle favorite:', err);
+        setFav(!shouldFavorite);
+        flash('Favorite not saved: ' + err.message, true);
       }
     }
 
@@ -1664,7 +1756,8 @@
           const raw = d.rawBySrc?.[s] || 0;
           const owned = d.allBySrc[s] || 0;
           const cls = raw > 0 ? 'source-chip has-data' : 'source-chip zero';
-          return `<span class="${cls}" title="${s}: ${raw} scraped, ${owned} primary in DB">${s} <span class="src-count">${raw}${owned > 0 ? '/' + owned : ''}</span></span>`;
+          const count = `${raw}${owned > 0 ? '/' + owned : ''}`;
+          return `<span class="${cls}" title="${escapeHtml(`${s}: ${raw} scraped, ${owned} primary in DB`)}">${escapeHtml(s)} <span class="src-count">${escapeHtml(count)}</span></span>`;
         }).join('');
       } catch (err) {
         console.error('Failed to load sources:', err);
@@ -1713,10 +1806,25 @@
       }
     }
 
+    /** CSS class and label for one log row's status. */
+    function logStatusView(e) {
+      switch (e.status) {
+        case 'success': return e.rawCount > 0 ? ['log-ok', 'OK'] : ['log-zero', 'OK (0)'];
+        case 'empty': return ['log-warn', 'EMPTY'];
+        case 'timeout': return ['log-err', `TIMEOUT (${e.rawCount})`];
+        case 'unchecked': return ['log-warn', 'UNCHECKED'];
+        case 'skipped': return ['log-zero', 'SKIPPED'];
+        case 'disabled': return ['log-zero', 'DISABLED'];
+        case 'error': return ['log-err', 'ERROR'];
+        default: return ['log-err', String(e.status || 'UNKNOWN').toUpperCase()];
+      }
+    }
+
     async function loadScraperLogs() {
       const container = document.getElementById('logsContent');
       try {
         const res = await fetch('/api/scraper-logs?limit=100');
+        if (!res.ok) throw new Error('HTTP ' + res.status);
         const data = await res.json();
         const logs = data.logs;
 
@@ -1771,12 +1879,7 @@
               </div>`;
 
           for (const e of entries) {
-            const statusCls = e.status === 'timeout' ? 'log-err'
-              : e.status === 'success' ? (e.rawCount > 0 ? 'log-ok' : 'log-zero')
-              : 'log-err';
-            const statusLabel = e.status === 'timeout' ? `TIMEOUT (${e.rawCount})`
-              : e.status === 'success' ? (e.rawCount > 0 ? 'OK' : 'OK (0)')
-              : 'ERROR';
+            const [statusCls, statusLabel] = logStatusView(e);
             const durStr = (e.durationMs / 1000).toFixed(1) + 's';
 
             // For enrich logs, errorMessage contains per-VIN details (not errors)
@@ -1794,7 +1897,7 @@
 
             html += `<div class="log-row">
               <span>${escHtml(e.source)}</span>
-              <span class="${statusCls}">${statusLabel}</span>
+              <span class="${statusCls}">${escapeHtml(statusLabel)}</span>
               <span class="log-num">${e.rawCount}</span>
               <span class="log-num">${e.dedupedCount}</span>
               <span class="log-num">${e.filteredCount}</span>
@@ -1809,14 +1912,12 @@
 
         container.innerHTML = html;
       } catch (err) {
-        container.innerHTML = `<div style="color:#f85149">Failed to load logs: ${err.message}</div>`;
+        container.innerHTML = `<div style="color:#f85149">Failed to load logs: ${escapeHtml(err.message)}</div>`;
       }
     }
 
     function escHtml(s) {
-      const d = document.createElement('div');
-      d.textContent = s;
-      return d.innerHTML;
+      return escapeHtml(s);
     }
 
     // Initial load (grid data + state restore handled in onGridReady)
