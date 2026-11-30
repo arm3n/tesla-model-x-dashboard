@@ -4,6 +4,11 @@ Extracts listing data from search result pages and VINs from detail pages.
 nodriver bypasses Cars.com's bot detection that blocks plain fetch/curl.
 
 Outputs JSON array of listings to stdout between markers.
+
+Exit codes: 0 complete, 2 blocked, 3 detail fetch interrupted (5 failures in
+a row), 5 search data missing, 6 stopped at the search-page or detail cap
+with more left. Markers already printed are flushed before a non-zero exit,
+so the caller keeps those results.
 """
 
 import nodriver as uc
@@ -210,18 +215,19 @@ async def human_scroll(page):
 
 
 async def extract_search_listings(page, page_num):
-    """Extract listings from the current search results page."""
+    """Extract listings from the current search results page.
+    Returns None when the page gave no data at all (not an empty search)."""
     result = await page.evaluate(EXTRACT_SEARCH_JS)
     if not result:
         print(f"[Cars.com] No data extracted from page {page_num}", file=sys.stderr)
-        return []
+        return None
 
     try:
         items = json.loads(result)
         return items
     except (json.JSONDecodeError, TypeError):
         print(f"[Cars.com] Failed to parse search data on page {page_num}", file=sys.stderr)
-        return []
+        return None
 
 
 async def fetch_detail_vin(browser, url, index, total):
@@ -251,7 +257,7 @@ async def main():
     print("[Cars.com] Launching undetected Chrome...", file=sys.stderr)
     browser = await uc.start(headless=False)
     try:
-        await _run(browser)
+        return await _run(browser)
     finally:
         try:
             browser.stop()
@@ -262,6 +268,7 @@ async def main():
 async def _run(browser):
     all_items = []
     max_pages = 5
+    exit_code = 0
 
     # --- Page 1 ---
     print(f"[Cars.com] Loading search page 1...", file=sys.stderr)
@@ -278,7 +285,7 @@ async def _run(browser):
             print("__CARSCOM_RESULTS_START__")
             print("[]")
             print("__CARSCOM_RESULTS_END__")
-            return
+            return 2
 
     # Wait for results to load, then scroll aggressively to trigger lazy loading
     await human_scroll(page)
@@ -303,6 +310,9 @@ async def _run(browser):
         print(f"[Cars.com] Page 1 (retry): {count} vehicle links found", file=sys.stderr)
 
     items = await extract_search_listings(page, 1)
+    if items is None:
+        exit_code = 5
+        items = []
     all_items.extend(items)
     print(f"[Cars.com] Page 1: {len(items)} listings extracted", file=sys.stderr)
 
@@ -330,6 +340,7 @@ async def _run(browser):
     if total_reported > 0:
         print(f"[Cars.com] Page reports {total_reported} total results", file=sys.stderr)
 
+    stopped_early = False
     for page_num in range(2, max_pages + 1):
         if len(items) < 20:
             # Less than a full page, likely last page
@@ -350,6 +361,7 @@ async def _run(browser):
 
         if await is_blocked(page):
             print(f"[Cars.com] Blocked on page {page_num}, stopping", file=sys.stderr)
+            exit_code = 2
             break
 
         await human_scroll(page)
@@ -361,6 +373,9 @@ async def _run(browser):
             await asyncio.sleep(1)
 
         items = await extract_search_listings(page, page_num)
+        if items is None:
+            exit_code = 5
+            break
         if len(items) == 0:
             print(f"[Cars.com] Page {page_num}: 0 results, stopping", file=sys.stderr)
             break
@@ -371,6 +386,11 @@ async def _run(browser):
         if items:
             print("__CARSCOM_PAGE_RESULTS__" + json.dumps(items) + "__END_PAGE__")
             sys.stdout.flush()
+    else:
+        # The loop ran to max_pages without a stop condition: more pages may remain.
+        if len(items) >= 20 and not (total_reported > 0 and len(all_items) >= total_reported):
+            print(f"[Cars.com] Stopped at the {max_pages}-page cap with full pages left", file=sys.stderr)
+            stopped_early = True
 
     print(f"[Cars.com] Search phase complete: {len(all_items)} listings", file=sys.stderr)
 
@@ -378,7 +398,7 @@ async def _run(browser):
         print("__CARSCOM_RESULTS_START__")
         print("[]")
         print("__CARSCOM_RESULTS_END__")
-        return
+        return exit_code
 
     # --- Detail phase: fetch VINs ---
     # Deduplicate by URL
@@ -390,6 +410,9 @@ async def _run(browser):
             unique_items.append(item)
 
     detail_limit = min(len(unique_items), 60)
+    if len(unique_items) > detail_limit:
+        print(f"[Cars.com] Detail cap: {detail_limit} of {len(unique_items)} listings", file=sys.stderr)
+        stopped_early = True
     print(f"[Cars.com] Fetching {detail_limit} detail pages for VINs...", file=sys.stderr)
 
     ok_count = 0
@@ -425,6 +448,8 @@ async def _run(browser):
 
         if consecutive_fail >= 5:
             print(f"[Cars.com] 5 consecutive detail failures, stopping", file=sys.stderr)
+            if exit_code == 0:
+                exit_code = 3
             break
 
         if (i + 1) % 10 == 0:
@@ -450,7 +475,12 @@ async def _run(browser):
     print("__CARSCOM_RESULTS_START__")
     print(json.dumps(final))
     print("__CARSCOM_RESULTS_END__")
+    if exit_code == 0 and stopped_early:
+        exit_code = 6
+    return exit_code
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    code = asyncio.run(main())
+    sys.stdout.flush()
+    sys.exit(code or 0)

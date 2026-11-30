@@ -1,4 +1,4 @@
-import type { RawListing } from "./types.ts";
+import { ScraperIncompleteError, ScraperTimeoutError, type RawListing } from "./types.ts";
 import { resolve, dirname } from "path";
 import { fileURLToPath } from "url";
 import { killProcessTree } from "./process-util.ts";
@@ -37,31 +37,48 @@ function parseItem(item: any): RawListing | null {
  * Scrapes Cars.com used Tesla Model X Plaid inventory using a Python subprocess
  * (nodriver / undetected Chrome) to bypass Cars.com's bot detection.
  */
+/** Injectable for tests: the command to run and the internal timeout. */
+export interface CarsComDeps {
+  cmd: string[];
+  timeoutMs: number;
+}
+
+/** cars-com-fetch.py exit code for "stopped at a page or detail cap with more left". */
+const EXIT_INCOMPLETE = 6;
+
+/**
+ * Exit codes from cars-com-fetch.py: 0 complete, 2 blocked, 3 detail fetch
+ * interrupted, 5 search data missing, 6 stopped at a cap with more left
+ * (thrown as ScraperIncompleteError). Any non-zero exit throws here after the
+ * streamed results were already handed on.
+ */
 export async function scrapeCarsCom(
   onProgress?: (msg: string) => void,
   onPartialResults?: (batch: RawListing[]) => void,
+  deps: Partial<CarsComDeps> = {},
 ): Promise<RawListing[]> {
+  const d: CarsComDeps = { cmd: ["python", FETCH_SCRIPT], timeoutMs: 295_000, ...deps };
   const msg = "[Cars.com] Launching Python scraper (nodriver)...";
   console.log(msg);
   onProgress?.(msg);
 
-  const proc = Bun.spawn(["python", FETCH_SCRIPT], {
+  const proc = Bun.spawn(d.cmd, {
     cwd: PROJECT_ROOT,
     stdout: "pipe",
     stderr: "pipe",
     env: { ...process.env },
   });
 
-  // 295s timeout — kill subprocess tree (Python + Chrome children)
+  // Internal timeout (295s) — kill subprocess tree (Python + Chrome children)
   // Outer timeout in refresh.ts is 325s (30s gap for process tree cleanup)
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
     killProcessTree(proc.pid);
-    const tmsg = "[Cars.com] Timed out after 295s — killed subprocess tree";
+    const tmsg = `[Cars.com] Timed out after ${d.timeoutMs / 1000}s — killed subprocess tree`;
     console.error(tmsg);
     onProgress?.(tmsg);
-  }, 295_000);
+  }, d.timeoutMs);
 
   const results: RawListing[] = [];
 
@@ -69,6 +86,7 @@ export async function scrapeCarsCom(
   const stderrReader = proc.stderr.getReader();
   const stderrDecoder = new TextDecoder();
   let stderrBuf = "";
+  let lastStderr = "";
   const stderrDone = (async () => {
     try {
       while (true) {
@@ -82,12 +100,14 @@ export async function scrapeCarsCom(
           if (line) {
             console.log(line);
             onProgress?.(line);
+            if (line.startsWith("[Cars.com]")) lastStderr = line; // skip Python shutdown noise
           }
         }
       }
       if (stderrBuf.trim()) {
         console.log(stderrBuf.trim());
         onProgress?.(stderrBuf.trim());
+        if (stderrBuf.trim().startsWith("[Cars.com]")) lastStderr = stderrBuf.trim();
       }
     } catch {}
   })();
@@ -139,12 +159,23 @@ export async function scrapeCarsCom(
   })();
 
   await Promise.all([stderrDone, stdoutDone]);
-  await proc.exited;
+  const exitCode = await proc.exited;
   clearTimeout(timer);
 
   if (timedOut) {
-    console.log(`[Cars.com] Timed out but collected ${results.length} partial listings`);
-    return results;
+    throw new ScraperTimeoutError(
+      `[Cars.com] Timed out after ${d.timeoutMs / 1000}s with ${results.length} partial listings`,
+    );
+  }
+  if (exitCode === EXIT_INCOMPLETE) {
+    throw new ScraperIncompleteError(
+      `[Cars.com] Stopped at a cap with more left after ${results.length} listings: ${lastStderr.slice(0, 200)}`,
+    );
+  }
+  if (exitCode !== 0) {
+    throw new Error(
+      `[Cars.com] Fetcher exited with code ${exitCode} after ${results.length} listings: ${lastStderr.slice(0, 200)}`,
+    );
   }
 
   // Check for final bulk marker (fallback if streaming yielded nothing)
@@ -164,7 +195,7 @@ export async function scrapeCarsCom(
   }
 
   if (results.length === 0) {
-    console.log("[Cars.com] 0 listings — likely blocked or no VINs extracted");
+    console.log("[Cars.com] 0 listings");
   } else {
     console.log(`[Cars.com] Done — ${results.length} listings`);
   }
