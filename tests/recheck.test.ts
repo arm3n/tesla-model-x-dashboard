@@ -1,0 +1,240 @@
+// Phase 1B re-check tests. In-process, temp DBs only; no live scraper, browser or network.
+// The Python fetcher runs once under a fake nodriver module (no browser is started).
+import { describe, test, expect, beforeEach, afterAll } from "bun:test";
+import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
+import { join, resolve } from "path";
+import { getDb, closeDb, upsertListings, markPossiblySold } from "../src/db.ts";
+import { refreshVins, type ScraperDef, type EdmundsVdpRunner } from "../scripts/refresh.ts";
+import { parseVdpOutput } from "../src/scraper/edmunds.ts";
+import type { Listing, RawListing } from "../src/scraper/types.ts";
+
+const TMP = mkdtempSync(join(tmpdir(), "tmxd-recheck-"));
+const VDP_SCRIPT = resolve(import.meta.dir, "../scripts/edmunds-vdp-fetch.py");
+let dbCounter = 0;
+
+beforeEach(() => {
+  closeDb();
+  process.env.DASHBOARD_DB = join(TMP, `t${++dbCounter}.db`);
+  getDb();
+});
+afterAll(() => {
+  closeDb();
+  try { rmSync(TMP, { recursive: true, force: true }); } catch {}
+});
+
+const A = "7SAXCBE60PF000001";
+const B = "7SAXCBE61PF000002";
+const C = "7SAXCBE62PF000003";
+const OTHER = "7SAXCBE63PF000009";
+const OLD_SEEN = "2026-11-01T00:00:00.000Z";
+
+function listing(vin: string, over: Partial<Listing> = {}): Listing {
+  return {
+    vin, source: "edmunds", url: `https://www.edmunds.com/tesla/model-x/2024/vin/${vin}/`, price: 80000,
+    mileage: 10000, year: 2024, trim: "Plaid", exteriorColor: "Red", interiorColor: "Black", seatCount: 6,
+    hw4Status: "confirmed", dealerName: "Dealer", dealerLocation: "Fremont, CA", imageUrl: null,
+    listedDate: null, firstSeen: OLD_SEEN, lastSeen: OLD_SEEN, isActive: true, titleStatus: "clean",
+    accidentHistory: "clean", completenessScore: 10, urlVerified: true, ...over,
+  };
+}
+function raw(vin: string, source = "edmunds", price = 79000): RawListing {
+  return {
+    vin, source, url: `https://example.test/${vin}`, price, mileage: 10500, year: 2024, trim: "Plaid",
+    exteriorColor: "Red", interiorColor: "Black", seatCount: 6, dealerName: "Dealer", dealerLocation: "CA",
+    imageUrl: null, listedDate: null, titleStatus: "clean", accidentHistory: "clean",
+  };
+}
+/** Fetcher-shaped item (what EXTRACT_VDP_JS returns under `item`). */
+function vdpItem(vin: string) {
+  return { vin, price: 79000, mileage: 10500, year: 2024, trim: "Plaid", numberOfSeats: 6, exteriorColor: "Red", interiorColor: "Black", dealerName: "Dealer", dealerCity: "Fremont", dealerState: "CA", cleanTitle: true, noAccidents: true };
+}
+const result = (vin: string) => `__VDP_RESULT__${JSON.stringify(vdpItem(vin))}__END_VDP__\n`;
+const notFound = (vin: string) => `__VDP_NOTFOUND__${vin}__END_VDP__\n`;
+const blocked = (vin: string) => `__VDP_BLOCKED__${vin}__END_VDP__\n`;
+
+/** Edmunds runner stub that replays canned fetcher stdout through the real parser. */
+function vdpStub(stdout: string): EdmundsVdpRunner {
+  return async (vins) => parseVdpOutput(vins.map((v) => v.vin), stdout);
+}
+const noScrapers: ScraperDef[] = [];
+const edmundsReq = (...vins: string[]) => vins.map((vin) => ({ vin, year: 2024, source: "edmunds" }));
+function row(vin: string): any {
+  return getDb().prepare("SELECT * FROM listings WHERE vin = ?").get(vin);
+}
+
+// ---------------------------------------------------------------------------
+describe("Edmunds markers", () => {
+  test("mixed batch: A found, B blocked leaves B unchanged", async () => {
+    upsertListings([listing(A), listing(B)]);
+    const before = row(B);
+    const r = await refreshVins(edmundsReq(A, B), undefined, undefined, { scrapers: noScrapers, edmundsVdp: vdpStub(result(A) + blocked(B)) });
+    expect(r.outcomes.get(A)).toBe("found");
+    expect(r.outcomes.get(B)).toBe("unchecked");
+    expect(row(B)).toEqual(before);
+    expect(row(A).lastSeen > OLD_SEEN).toBe(true);
+  });
+
+  test("timeout midway leaves the remaining VINs unchecked", () => {
+    const cut = result(A) + `__VDP_NOTFOUND__${B}`; // killed before __END_VDP__; C never reached
+    const r = parseVdpOutput([A, B, C], cut);
+    expect([...r.outcomes]).toEqual([[A, "found"], [B, "unchecked"], [C, "unchecked"]]);
+    expect(r.listings.map((l) => l.vin)).toEqual([A]);
+  });
+
+  test("not_found marker gives not_found; blocked gives blocked; no output gives unchecked", () => {
+    const r = parseVdpOutput([A, B, C], notFound(A) + blocked(B));
+    expect([...r.outcomes]).toEqual([[A, "not_found"], [B, "blocked"], [C, "unchecked"]]);
+  });
+
+  test("rows and markers for VINs that were not requested are dropped", () => {
+    const r = parseVdpOutput([A], result(OTHER) + notFound(OTHER));
+    expect(r.listings).toEqual([]);
+    expect([...r.outcomes]).toEqual([[A, "unchecked"]]);
+  });
+
+  test("refreshVins keeps only Edmunds rows for requested VINs", async () => {
+    upsertListings([listing(A)]);
+    const stray: EdmundsVdpRunner = async () => ({ listings: [{ ...raw(OTHER) }], outcomes: new Map([[A, "found" as const]]) });
+    const r = await refreshVins(edmundsReq(A), undefined, undefined, { scrapers: noScrapers, edmundsVdp: stray });
+    expect(row(OTHER)).toBeNull();
+    expect(r.outcomes.get(A)).toBe("unchecked"); // no row for A was actually returned
+  });
+
+  test("a throwing Edmunds runner changes nothing", async () => {
+    upsertListings([listing(A)]);
+    const before = row(A);
+    const r = await refreshVins(edmundsReq(A), undefined, undefined, { scrapers: noScrapers, edmundsVdp: async () => { throw new Error("spawn failed"); } });
+    expect(r.outcomes.get(A)).toBe("unchecked");
+    expect(row(A)).toEqual(before);
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe("Edmunds extractor (real EXTRACT_VDP_JS)", () => {
+  const py = readFileSync(VDP_SCRIPT, "utf8");
+  const snippet = py.split('EXTRACT_VDP_JS = """')[1]!.split('"""')[0]!;
+  function extract(state: unknown, target: string): any {
+    const fn = new Function("window", `return ${snippet.trim()};`)({ __PRELOADED_STATE__: state });
+    return JSON.parse(fn(target));
+  }
+  const srp = (results: unknown) => ({ inventory: { searchResults: { inventories: { results } } } });
+  const srpRow = (vin: string) => ({ vin, prices: { displayPrice: 79000 }, vehicleInfo: { mileage: 10500, styleInfo: { year: 2024, trim: "Plaid" } } });
+
+  test("empty results array gives not_found", () => {
+    expect(extract(srp([]), A).status).toBe("not_found");
+  });
+  test("missing state gives blocked", () => {
+    expect(extract(undefined, A).status).toBe("blocked");
+    expect(extract({ other: 1 }, A).status).toBe("blocked");
+  });
+  test("non-empty results without the target give blocked", () => {
+    expect(extract(srp([srpRow(OTHER)]), A).status).toBe("blocked");
+  });
+  test("target at index 1 counts as found", () => {
+    const out = extract(srp([srpRow(OTHER), srpRow(A)]), A);
+    expect(out.status).toBe("found");
+    expect(out.item.vin).toBe(A);
+    expect(out.item.price).toBe(79000);
+  });
+  test("target matching ignores case", () => {
+    expect(extract(srp([srpRow(A)]), A.toLowerCase()).status).toBe("found");
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe("Python fetcher batch (fake nodriver)", () => {
+  test("a per-VIN exception yields blocked and the batch continues", () => {
+    const harness = join(TMP, "harness.py");
+    writeFileSync(harness, `
+import sys, types, json, asyncio, importlib.util
+script, a, b, c, d = sys.argv[1:6]
+async def no_sleep(*_a, **_k): return None
+asyncio.sleep = no_sleep
+class Page:
+    def __init__(self, url): self.url = url
+    async def evaluate(self, expr):
+        if expr == "document.title":
+            return "Access Denied" if d in self.url else "Edmunds"
+        if expr.startswith("window.scrollBy"): return None
+        if a in expr[-30:]: return json.dumps({"status": "found", "item": {"vin": a, "price": 79000, "mileage": 10500}})
+        if b in expr[-30:]: raise RuntimeError("page crashed")
+        if c in expr[-30:]: return json.dumps({"status": "not_found", "reason": "search results empty"})
+        return None
+class Browser:
+    async def get(self, url): return Page(url)
+    def stop(self): pass
+fake = types.ModuleType("nodriver")
+async def start(**_k): return Browser()
+fake.start = start
+sys.modules["nodriver"] = fake
+spec = importlib.util.spec_from_file_location("vdp", script)
+mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
+sys.argv = [script] + [f"{v}:2024" for v in (a, b, c, d)]
+asyncio.run(mod.main())
+`);
+    const proc = Bun.spawnSync(["python", "-I", harness, VDP_SCRIPT, A, B, C, OTHER], { stdout: "pipe", stderr: "pipe" });
+    const stdout = proc.stdout.toString();
+    expect(proc.exitCode).toBe(0);
+    const r = parseVdpOutput([A, B, C, OTHER], stdout);
+    expect([...r.outcomes]).toEqual([[A, "found"], [B, "blocked"], [C, "not_found"], [OTHER, "blocked"]]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe("non-Edmunds sources never write a note", () => {
+  const req = (vin: string) => [{ vin, year: 2024, source: "tesla" }];
+  const stub = (fn: ScraperDef["fn"]): ScraperDef[] => [{ name: "Stub Tesla", key: "tesla", timeout: 5000, fn }];
+
+  test("a source that errors changes nothing", async () => {
+    upsertListings([listing(A, { source: "tesla" })]);
+    const before = row(A);
+    const r = await refreshVins(req(A), undefined, undefined, { scrapers: stub(async () => { throw new Error("503"); }), edmundsVdp: vdpStub("") });
+    expect(r.outcomes.get(A)).toBe("unchecked");
+    expect(row(A)).toEqual(before);
+  });
+  test("a source that returns nothing changes nothing", async () => {
+    upsertListings([listing(A, { source: "tesla" })]);
+    const before = row(A);
+    const r = await refreshVins(req(A), undefined, undefined, { scrapers: stub(async () => []), edmundsVdp: vdpStub("") });
+    expect(r.outcomes.get(A)).toBe("unchecked");
+    expect(row(A)).toEqual(before);
+  });
+  test("a clean run that lacks the VIN changes nothing", async () => {
+    upsertListings([listing(A, { source: "tesla" })]);
+    const before = row(A);
+    const r = await refreshVins(req(A), undefined, undefined, { scrapers: stub(async () => [raw(B, "tesla")]), edmundsVdp: vdpStub("") });
+    expect(r.outcomes.get(A)).toBe("unchecked");
+    expect(row(A)).toEqual(before);
+    expect(row(B)).toBeNull(); // unrequested VINs are not upserted
+  });
+  test("a run that contains the VIN gives found and clears an existing note", async () => {
+    upsertListings([listing(A, { source: "tesla" })]);
+    markPossiblySold([A]);
+    expect(row(A).possiblySold).not.toBeNull();
+    const r = await refreshVins(req(A), undefined, undefined, { scrapers: stub(async () => [raw(A, "tesla")]), edmundsVdp: vdpStub("") });
+    expect(r.outcomes.get(A)).toBe("found");
+    expect(row(A).possiblySold).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe("note lifecycle", () => {
+  test("an Edmunds not_found sets a dated note without hiding; a later found clears it", async () => {
+    upsertListings([listing(A)]);
+    const messages: string[] = [];
+    const r1 = await refreshVins(edmundsReq(A), (m) => messages.push(m), undefined, { scrapers: noScrapers, edmundsVdp: vdpStub(notFound(A)) });
+    expect(r1.outcomes.get(A)).toBe("not_found");
+    const noted = row(A);
+    expect(noted.possiblySold).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    expect(noted.isActive).toBe(1);
+    expect(noted.lastSeen).toBe(OLD_SEEN);
+    expect(messages.some((m) => m.includes(`${A}: no Edmunds results`))).toBe(true);
+    const log = getDb().prepare("SELECT * FROM scraper_logs WHERE type = 'rescrape' ORDER BY id DESC").get() as any;
+    expect(log.errorMessage).toContain("no Edmunds results (re-check note)");
+
+    const r2 = await refreshVins(edmundsReq(A), undefined, undefined, { scrapers: noScrapers, edmundsVdp: vdpStub(result(A)) });
+    expect(r2.outcomes.get(A)).toBe("found");
+    expect(row(A).possiblySold).toBeNull();
+  });
+});

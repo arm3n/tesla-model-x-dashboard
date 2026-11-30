@@ -8,7 +8,8 @@ Edmunds VDP pages load vehicle data via client-side API calls, while
 SRP embeds everything in __PRELOADED_STATE__ — same format the full
 scraper (edmunds-fetch.py) uses.
 
-Output: per-VIN JSON results between markers on stdout.
+Output: one marker per VIN on stdout (__VDP_RESULT__ json, __VDP_NOTFOUND__ vin
+or __VDP_BLOCKED__ vin, each ending __END_VDP__).
 Progress/errors on stderr.
 """
 
@@ -18,12 +19,18 @@ import json
 import sys
 import random
 
-# JS to extract vehicle data from __PRELOADED_STATE__ on SRP page.
-# Primary path is SRP results; VDP paths kept as fallback.
+# JS function expression, called with the target VIN, that reads
+# __PRELOADED_STATE__ on the SRP page. Primary path is SRP results; VDP paths
+# kept as fallback. Returns JSON with status:
+#   found     - a candidate whose vin equals the target (any position)
+#   not_found - SRP results is an array and is empty
+#   blocked   - anything else (no state, unknown shape, other VINs only)
+# tests/recheck.test.ts runs this exact snippet against mock states.
 EXTRACT_VDP_JS = """
-(() => {
+((target) => {
+    target = String(target || '').toUpperCase();
     const state = window.__PRELOADED_STATE__;
-    if (!state) return JSON.stringify({found: false, reason: 'no __PRELOADED_STATE__'});
+    if (!state || typeof state !== 'object') return JSON.stringify({status: 'blocked', reason: 'no __PRELOADED_STATE__'});
 
     // VDP paths (fallback if page structure changes)
     const candidates = [
@@ -40,8 +47,8 @@ EXTRACT_VDP_JS = """
     }
 
     for (const r of candidates) {
-        const vin = (r.vin || '').toUpperCase();
-        if (!vin || vin.length !== 17) continue;
+        const vin = String((r && r.vin) || '').toUpperCase();
+        if (!vin || vin.length !== 17 || vin !== target) continue;
 
         const vi = r.vehicleInfo || {};
         const si = vi.styleInfo || {};
@@ -69,7 +76,7 @@ EXTRACT_VDP_JS = """
         }
 
         return JSON.stringify({
-            found: true,
+            status: 'found',
             item: {
                 vin: vin,
                 price: prices.displayPrice || prices.advertisedPrice || 0,
@@ -103,8 +110,14 @@ EXTRACT_VDP_JS = """
         });
     }
 
-    return JSON.stringify({found: false, reason: 'no vehicle data in known paths'});
-})()
+    if (Array.isArray(srpResults) && srpResults.length === 0) {
+        return JSON.stringify({status: 'not_found', reason: 'search results empty'});
+    }
+    const reason = Array.isArray(srpResults)
+        ? 'results do not contain the target VIN'
+        : 'no search results in state';
+    return JSON.stringify({status: 'blocked', reason: reason});
+})
 """
 
 
@@ -118,7 +131,8 @@ async def is_blocked(page):
 
 async def fetch_vdp(browser, vin, year, attempt=1):
     """Fetch a single listing via SRP filtered by VIN.
-    VDP pages load data via API calls, but SRP embeds it in __PRELOADED_STATE__."""
+    VDP pages load data via API calls, but SRP embeds it in __PRELOADED_STATE__.
+    Returns (status, item, reason) with status found | not_found | blocked."""
     url = (
         f"https://www.edmunds.com/inventory/srp.html"
         f"?inventorytype=used&make=tesla&model=tesla|model-x&vin={vin}"
@@ -137,8 +151,7 @@ async def fetch_vdp(browser, vin, year, attempt=1):
             await browser.get("https://www.edmunds.com/")
             await asyncio.sleep(random.uniform(3, 5))
             return await fetch_vdp(browser, vin, year, attempt + 1)
-        print(f"[Edmunds VDP] Still blocked for {vin} after retry", file=sys.stderr)
-        return None
+        return ("blocked", None, "still blocked after retry")
 
     # Simulate reading the page
     for _ in range(random.randint(1, 3)):
@@ -146,18 +159,22 @@ async def fetch_vdp(browser, vin, year, attempt=1):
         await page.evaluate(f"window.scrollBy(0, {scroll_amount})")
         await asyncio.sleep(random.uniform(0.3, 0.8))
 
-    result = await page.evaluate(EXTRACT_VDP_JS)
-    if not result:
-        print(f"[Edmunds VDP] No state for {vin}", file=sys.stderr)
-        return None
+    result = await page.evaluate(f"{EXTRACT_VDP_JS}({json.dumps(vin)})")
+    if not result or not isinstance(result, str):
+        return ("blocked", None, "no result from page")
 
     data = json.loads(result)
-    if not data.get("found"):
-        reason = data.get("reason", "unknown")
-        print(f"[Edmunds VDP] No data for {vin}: {reason}", file=sys.stderr)
-        return None
+    status = data.get("status")
+    if status == "found" and isinstance(data.get("item"), dict) and data["item"].get("vin") == vin:
+        return ("found", data["item"], None)
+    if status == "not_found":
+        return ("not_found", None, data.get("reason"))
+    return ("blocked", None, data.get("reason", "unknown"))
 
-    return data["item"]
+
+def emit(marker, payload):
+    print(marker + payload + "__END_VDP__")
+    sys.stdout.flush()
 
 
 async def main():
@@ -187,18 +204,22 @@ async def main():
                 # Human-like delay between pages
                 await asyncio.sleep(random.uniform(3, 6))
 
-            item = await fetch_vdp(browser, vin, year)
-            if item:
+            # One failure never aborts the batch: it is "blocked" for this VIN only.
+            try:
+                status, item, reason = await fetch_vdp(browser, vin, year)
+            except Exception as e:
+                status, item, reason = "blocked", None, f"error: {e}"
+
+            if status == "found":
                 results.append(item)
-                print(f"[Edmunds VDP] Got data for {vin}: ${item['price']:,} {item['mileage']:,}mi", file=sys.stderr)
-                # Emit per-VIN result immediately
-                print("__VDP_RESULT__" + json.dumps(item) + "__END_VDP__")
-                sys.stdout.flush()
+                print(f"[Edmunds VDP] Got data for {vin}: ${item.get('price') or 0:,} {item.get('mileage') or 0:,}mi", file=sys.stderr)
+                emit("__VDP_RESULT__", json.dumps(item))
+            elif status == "not_found":
+                print(f"[Edmunds VDP] No results for {vin} on Edmunds", file=sys.stderr)
+                emit("__VDP_NOTFOUND__", vin)
             else:
-                print(f"[Edmunds VDP] No data for {vin}", file=sys.stderr)
-                # Emit a miss marker so the caller knows this VIN was attempted
-                print("__VDP_MISS__" + vin + "__END_VDP__")
-                sys.stdout.flush()
+                print(f"[Edmunds VDP] Could not check {vin}: {reason}", file=sys.stderr)
+                emit("__VDP_BLOCKED__", vin)
 
         print(f"[Edmunds VDP] Done — {len(results)}/{len(pairs)} VINs fetched", file=sys.stderr)
     finally:

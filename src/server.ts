@@ -428,15 +428,16 @@ export function createFetchHandler(deps: FetchHandlerDeps): (req: Request) => Pr
       beginJob();
 
       if (vins) {
-        // Per-VIN re-scrape mode (fast — skips full pagination). Nothing is marked sold.
+        // Per-VIN re-scrape mode (fast — skips full pagination). Only an Edmunds not_found adds a dated note.
         logProgress(`Re-scraping ${vins.length} VIN(s)...`);
 
         deps.refreshVins(vins, (msg) => logProgress(msg), updateScraperStatus)
           .then((result) => {
             let msg = `Done! Re-scraped ${result.updated} listing(s)`;
-            if (result.missing.length > 0) {
-              msg += ` — ${result.missing.length} not found (unchecked)`;
-            }
+            const counts = { not_found: 0, unchecked: 0 };
+            for (const o of result.outcomes.values()) if (o !== "found") counts[o]++;
+            if (counts.not_found > 0) msg += ` — ${counts.not_found} with no Edmunds results (noted)`;
+            if (counts.unchecked > 0) msg += ` — ${counts.unchecked} not found (unchecked)`;
             logProgress(msg, "done");
           })
           .catch((err) => {

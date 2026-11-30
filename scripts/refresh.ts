@@ -5,7 +5,7 @@ import { scrapeTesla } from "../src/scraper/tesla.ts";
 import { scrapeTrueCar } from "../src/scraper/truecar.ts";
 import { scrapeAutotrader } from "../src/scraper/autotrader.ts";
 import { scrapeEbayMotors } from "../src/scraper/ebay-motors.ts";
-import { scrapeEdmunds, scrapeEdmundsVdp } from "../src/scraper/edmunds.ts";
+import { scrapeEdmunds, scrapeEdmundsVdp, type VdpResult } from "../src/scraper/edmunds.ts";
 import { scrapeAutoDev } from "../src/scraper/auto-dev.ts";
 import { normalize } from "../src/normalize.ts";
 import {
@@ -15,6 +15,8 @@ import {
   insertScraperLog,
   applyEnrichmentCache,
   applyListingOverrides,
+  markPossiblySold,
+  clearPossiblySold,
 } from "../src/db.ts";
 import type { RawListing } from "../src/scraper/types.ts";
 
@@ -308,7 +310,10 @@ export async function refresh(
 export type EdmundsVdpRunner = (
   vins: { vin: string; year: number }[],
   onProgress?: (msg: string) => void,
-) => Promise<RawListing[]>;
+) => Promise<VdpResult>;
+
+/** Per-VIN re-check outcome. Only the Edmunds per-VIN check can say not_found. */
+export type RecheckOutcome = "found" | "not_found" | "unchecked";
 
 export interface RefreshVinsOptions {
   /** Scraper table to run (tests inject stubs). Defaults to SCRAPERS. */
@@ -321,15 +326,20 @@ export interface RefreshVinsOptions {
  * Per-VIN re-scrape: fetches fresh data for specific VINs without running
  * the full paginated scrapers. For Edmunds, uses the per-VIN VDP fetcher.
  * For other sources, runs the full scraper and keeps the requested VINs.
- * A VIN that is not returned is reported as "not found (unchecked)"; nothing
- * is marked sold or hidden.
+ *
+ * Each VIN gets one outcome:
+ *  - found: some source returned it (clears any re-check note);
+ *  - not_found: the Edmunds per-VIN search came back empty. This is the only
+ *    path that writes the dated re-check note (possiblySold); it never hides;
+ *  - unchecked: anything else. Other sources can swallow page errors or stop
+ *    early, so their absence proves nothing and changes nothing.
  */
 export async function refreshVins(
   vins: { vin: string; year: number; source: string }[],
   onProgress?: ProgressCallback,
   onScraperStatus?: ScraperStatusCallback,
   options: RefreshVinsOptions = {},
-): Promise<{ updated: number; missing: string[] }> {
+): Promise<{ updated: number; outcomes: Map<string, RecheckOutcome> }> {
   const log = (msg: string) => {
     console.log(msg);
     onProgress?.(msg);
@@ -347,6 +357,7 @@ export async function refreshVins(
 
   const rescrapeId = `rescrape-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   const allRaw: RawListing[] = [];
+  const edmundsNotFound = new Set<string>();
   const logEntries: { scraper: string; sourceKey: string; requested: string[]; raw: RawListing[]; status: ScraperOutcome; durationMs: number; error?: string }[] = [];
 
   // Initialize scraper statuses
@@ -367,15 +378,21 @@ export async function refreshVins(
       // Per-VIN Edmunds scrape via nodriver (bypasses Akamai)
       log(`[Edmunds] Re-scraping ${sourceVins.length} VIN(s) via VDP...`);
       let vdpCount = 0;
+      const vinSet = new Set(requested.map((v) => v.toUpperCase()));
       try {
-        const sourceRaw = await edmundsVdp(sourceVins, (msg) => {
+        const vdp = await edmundsVdp(sourceVins, (msg) => {
           log(msg);
           if (msg.includes("Got data for")) {
             vdpCount++;
             onScraperStatus?.(name, { status: "running", count: vdpCount, startedAt: startMs });
           }
         });
+        // Keep only rows for exactly the VINs that were asked about
+        const sourceRaw = vdp.listings.filter((r) => vinSet.has(String(r.vin).toUpperCase()));
         allRaw.push(...sourceRaw);
+        for (const [vin, outcome] of vdp.outcomes) {
+          if (outcome === "not_found" && vinSet.has(vin.toUpperCase())) edmundsNotFound.add(vin.toUpperCase());
+        }
         const durationMs = Date.now() - startMs;
         onScraperStatus?.(name, { status: "done", count: sourceRaw.length, startedAt: startMs, finishedAt: Date.now() });
         logEntries.push({ scraper: name, sourceKey, requested, raw: sourceRaw, status: sourceRaw.length > 0 ? "success" : "empty", durationMs });
@@ -418,12 +435,19 @@ export async function refreshVins(
     }
   }
 
-  // Report each VIN as found or not found (unchecked). Nothing is marked sold.
+  // One outcome per VIN. A sighting from any source wins over an Edmunds not_found.
   const foundVins = new Set(allRaw.map(r => String(r.vin).toUpperCase()));
+  const outcomes = new Map<string, RecheckOutcome>();
   for (const v of vins) {
-    log(`[rescrape] ${v.vin}: ${foundVins.has(v.vin.toUpperCase()) ? "found" : "not found (unchecked)"}`);
+    const key = v.vin.toUpperCase();
+    outcomes.set(v.vin, foundVins.has(key) ? "found" : edmundsNotFound.has(key) ? "not_found" : "unchecked");
   }
-  const missingVins = vins.filter(v => !foundVins.has(v.vin.toUpperCase()));
+  for (const [vin, outcome] of outcomes) {
+    const label = outcome === "found" ? "found"
+      : outcome === "not_found" ? "no Edmunds results (re-check note added)"
+      : "not found (unchecked)";
+    log(`[rescrape] ${vin}: ${label}`);
+  }
 
   let updated = 0;
   if (allRaw.length > 0) {
@@ -442,13 +466,21 @@ export async function refreshVins(
     log("No results to update.");
   }
 
+  // Dated re-check note: set only on an Edmunds not_found, cleared on any sighting.
+  const noted = [...outcomes].filter(([, o]) => o === "not_found").map(([v]) => v);
+  const seen = [...outcomes].filter(([, o]) => o === "found").map(([v]) => v);
+  markPossiblySold(noted);
+  clearPossiblySold(seen);
+
   // Write scraper logs (one per source); unchecked VINs are listed in the message
   const ts = new Date().toISOString();
   for (const entry of logEntries) {
     const found = new Set(entry.raw.map(r => String(r.vin).toUpperCase()));
-    const unchecked = entry.requested.filter(v => !found.has(v.toUpperCase()));
+    const notFound = entry.requested.filter(v => !found.has(v.toUpperCase()) && outcomes.get(v) === "not_found");
+    const unchecked = entry.requested.filter(v => !found.has(v.toUpperCase()) && outcomes.get(v) !== "not_found");
     const parts: string[] = [];
     if (entry.error) parts.push(entry.error);
+    if (notFound.length > 0) parts.push(`no Edmunds results (re-check note): ${notFound.join(", ")}`);
     if (unchecked.length > 0) parts.push(`not found (unchecked): ${unchecked.join(", ")}`);
     insertScraperLog({
       refreshId: rescrapeId,
@@ -464,7 +496,7 @@ export async function refreshVins(
     });
   }
 
-  return { updated, missing: missingVins.map(v => v.vin) };
+  return { updated, outcomes };
 }
 
 // Run directly

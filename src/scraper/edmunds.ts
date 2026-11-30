@@ -215,16 +215,76 @@ export async function scrapeEdmunds(
   return results;
 }
 
+export type VdpOutcome = "found" | "not_found" | "blocked" | "unchecked";
+
+export interface VdpResult {
+  listings: RawListing[];
+  outcomes: Map<string, VdpOutcome>;
+}
+
+const RESULT_START = "__VDP_RESULT__";
+const NOTFOUND_START = "__VDP_NOTFOUND__";
+const BLOCKED_START = "__VDP_BLOCKED__";
+const MARKER_END = "__END_VDP__";
+
 /**
- * Batch-scrape Edmunds VDP pages using nodriver (undetected Chrome).
- * Opens ONE browser session, visits each VIN's stored URL, extracts data.
- * Much more reliable than curl for Akamai-protected pages.
+ * Turns the fetcher's stdout into listings plus one outcome per requested VIN.
+ * Every requested VIN starts "unchecked" and changes only on a complete marker
+ * for that exact VIN, so a timeout, crash or early exit leaves the rest
+ * unchecked. Rows for VINs that were not requested are dropped.
+ */
+export function parseVdpOutput(requestedVins: string[], stdout: string): VdpResult {
+  const outcomes = new Map<string, VdpOutcome>();
+  for (const v of requestedVins) outcomes.set(v.toUpperCase(), "unchecked");
+  const listings: RawListing[] = [];
+  const markers = [RESULT_START, NOTFOUND_START, BLOCKED_START];
+
+  let pos = 0;
+  while (true) {
+    let next = -1;
+    let marker = "";
+    for (const m of markers) {
+      const i = stdout.indexOf(m, pos);
+      if (i !== -1 && (next === -1 || i < next)) { next = i; marker = m; }
+    }
+    if (next === -1) break;
+    const endIdx = stdout.indexOf(MARKER_END, next);
+    if (endIdx === -1) break; // incomplete trailing marker (killed mid-write)
+    const payload = stdout.slice(next + marker.length, endIdx);
+    pos = endIdx + MARKER_END.length;
+
+    if (marker === RESULT_START) {
+      try {
+        const parsed = parseItem(JSON.parse(payload));
+        if (parsed && outcomes.has(parsed.vin)) {
+          listings.push(parsed);
+          outcomes.set(parsed.vin, "found");
+        }
+      } catch (err) {
+        console.error("[Edmunds VDP] Parse error:", (err as Error).message);
+      }
+    } else {
+      const vin = payload.trim().toUpperCase();
+      if (outcomes.has(vin) && outcomes.get(vin) !== "found") {
+        outcomes.set(vin, marker === NOTFOUND_START ? "not_found" : "blocked");
+      }
+    }
+  }
+  return { listings, outcomes };
+}
+
+/**
+ * Batch-scrape Edmunds per-VIN search pages using nodriver (undetected Chrome).
+ * Opens ONE browser session and checks each VIN. Returns the listings found and
+ * an outcome per VIN: found, not_found (Edmunds search came back empty),
+ * blocked, or unchecked (no marker: timeout, crash or early exit).
  */
 export async function scrapeEdmundsVdp(
   vins: { vin: string; year: number }[],
   onProgress?: (msg: string) => void,
-): Promise<RawListing[]> {
-  if (vins.length === 0) return [];
+): Promise<VdpResult> {
+  const requested = vins.map(v => v.vin.toUpperCase());
+  if (vins.length === 0) return { listings: [], outcomes: new Map() };
 
   const VDP_SCRIPT = resolve(PROJECT_ROOT, "scripts/edmunds-vdp-fetch.py");
   const args = vins.map(v => `${v.vin}:${v.year}`);
@@ -232,12 +292,18 @@ export async function scrapeEdmundsVdp(
   console.log(msg);
   onProgress?.(msg);
 
-  const proc = Bun.spawn(["python", VDP_SCRIPT, ...args], {
-    cwd: PROJECT_ROOT,
-    stdout: "pipe",
-    stderr: "pipe",
-    env: { ...process.env },
-  });
+  let proc: ReturnType<typeof Bun.spawn>;
+  try {
+    proc = Bun.spawn(["python", VDP_SCRIPT, ...args], {
+      cwd: PROJECT_ROOT,
+      stdout: "pipe",
+      stderr: "pipe",
+      env: { ...process.env },
+    });
+  } catch (err) {
+    onProgress?.(`[Edmunds VDP] Could not start fetcher: ${err}`);
+    return parseVdpOutput(requested, "");
+  }
 
   // 120s timeout — kill subprocess tree (Python + Chrome children)
   let timedOut = false;
@@ -249,10 +315,8 @@ export async function scrapeEdmundsVdp(
     onProgress?.(tmsg);
   }, 120_000);
 
-  const results: RawListing[] = [];
-
   // Stream stderr for progress
-  const stderrReader = proc.stderr.getReader();
+  const stderrReader = (proc.stderr as ReadableStream<Uint8Array>).getReader();
   const stderrDecoder = new TextDecoder();
   let stderrBuf = "";
   const stderrDone = (async () => {
@@ -278,54 +342,16 @@ export async function scrapeEdmundsVdp(
     } catch {}
   })();
 
-  // Stream stdout and parse per-VIN results
-  const stdoutReader = proc.stdout.getReader();
+  // Collect stdout; markers are parsed once the process ends
+  const stdoutReader = (proc.stdout as ReadableStream<Uint8Array>).getReader();
   const stdoutDecoder = new TextDecoder();
-  const stdoutChunks: string[] = [];
-  let stdoutBuf = "";
-  const RESULT_START = "__VDP_RESULT__";
-  const MISS_START = "__VDP_MISS__";
-  const MARKER_END = "__END_VDP__";
-
+  let stdout = "";
   const stdoutDone = (async () => {
     try {
       while (true) {
         const { done, value } = await stdoutReader.read();
         if (done) break;
-        stdoutChunks.push(stdoutDecoder.decode(value, { stream: true }));
-        stdoutBuf = stdoutChunks.join("");
-
-        // Parse complete markers
-        while (true) {
-          const resultIdx = stdoutBuf.indexOf(RESULT_START);
-          const missIdx = stdoutBuf.indexOf(MISS_START);
-
-          // Find whichever marker comes first
-          if (resultIdx === -1 && missIdx === -1) break;
-          if (resultIdx !== -1 && (missIdx === -1 || resultIdx < missIdx)) {
-            const endIdx = stdoutBuf.indexOf(MARKER_END, resultIdx);
-            if (endIdx === -1) break;
-            const jsonStr = stdoutBuf.slice(resultIdx + RESULT_START.length, endIdx);
-            stdoutBuf = stdoutBuf.slice(endIdx + MARKER_END.length);
-            stdoutChunks.length = 0;
-            stdoutChunks.push(stdoutBuf);
-            try {
-              const item = JSON.parse(jsonStr);
-              const parsed = parseItem(item);
-              if (parsed) results.push(parsed);
-            } catch (err) {
-              console.error("[Edmunds VDP] Parse error:", (err as Error).message);
-            }
-          } else if (missIdx !== -1) {
-            const endIdx = stdoutBuf.indexOf(MARKER_END, missIdx);
-            if (endIdx === -1) break;
-            const missVin = stdoutBuf.slice(missIdx + MISS_START.length, endIdx).trim();
-            stdoutBuf = stdoutBuf.slice(endIdx + MARKER_END.length);
-            stdoutChunks.length = 0;
-            stdoutChunks.push(stdoutBuf);
-            onProgress?.(`[Edmunds VDP] No data for ${missVin} (blocked or delisted)`);
-          }
-        }
+        stdout += stdoutDecoder.decode(value, { stream: true });
       }
     } catch {}
   })();
@@ -334,12 +360,12 @@ export async function scrapeEdmundsVdp(
   await proc.exited;
   clearTimeout(timer);
 
-  if (timedOut) {
-    console.log(`[Edmunds VDP] Timed out but collected ${results.length} partial results`);
-  } else {
-    console.log(`[Edmunds VDP] Done — ${results.length}/${vins.length} VINs fetched`);
-  }
+  const result = parseVdpOutput(requested, stdout);
+  const unchecked = [...result.outcomes.values()].filter(o => o === "unchecked").length;
+  const summary = timedOut
+    ? `[Edmunds VDP] Timed out: ${result.listings.length} found, ${unchecked} unchecked`
+    : `[Edmunds VDP] Done — ${result.listings.length}/${vins.length} VINs fetched`;
+  console.log(summary);
 
-  return results;
+  return result;
 }
-
