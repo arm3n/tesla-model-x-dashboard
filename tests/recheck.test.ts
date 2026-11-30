@@ -148,6 +148,7 @@ describe("Python fetcher batch (fake nodriver)", () => {
     const harness = join(TMP, "harness.py");
     writeFileSync(harness, `
 import sys, types, json, asyncio, importlib.util
+sys.dont_write_bytecode = True
 script, a, b, c, d = sys.argv[1:6]
 async def no_sleep(*_a, **_k): return None
 asyncio.sleep = no_sleep
