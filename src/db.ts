@@ -629,7 +629,7 @@ export function isFavorite(vin: string): boolean {
 export interface ScraperLogEntry {
   refreshId: string;
   source: string;
-  status: "success" | "error" | "skipped" | "timeout" | "empty" | "unchecked" | "disabled";
+  status: "success" | "error" | "skipped" | "timeout" | "empty" | "unchecked" | "disabled" | "incomplete";
   rawCount: number;
   dedupedCount: number;
   filteredCount: number;

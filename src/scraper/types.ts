@@ -57,3 +57,14 @@ export interface RawListing {
   /** Tesla option codes for definitive HW4/seat/color decode */
   optionCodes?: string[];
 }
+
+/**
+ * Thrown by a scraper that stopped at its safety page cap while more pages
+ * remained. Results it already streamed are kept; the log shows "incomplete".
+ */
+export class ScraperIncompleteError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ScraperIncompleteError";
+  }
+}

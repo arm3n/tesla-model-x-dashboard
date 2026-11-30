@@ -18,7 +18,7 @@ import {
   markPossiblySold,
   clearPossiblySold,
 } from "../src/db.ts";
-import type { RawListing } from "../src/scraper/types.ts";
+import { ScraperIncompleteError, type RawListing } from "../src/scraper/types.ts";
 
 export type ProgressCallback = (msg: string) => void;
 export type ScraperStatusCallback = (name: string, status: ScraperStatus) => void;
@@ -54,7 +54,7 @@ export interface ScraperDef {
 
 export const SCRAPERS: ScraperDef[] = [
   { name: "Tesla Inventory", key: "tesla", fn: scrapeTesla, timeout: 180_000 },
-  { name: "MarketCheck", key: "marketcheck", fn: scrapeMarketCheck, timeout: 30_000 },
+  { name: "MarketCheck", key: "marketcheck", fn: scrapeMarketCheck, timeout: 120_000 },
   { name: "Auto.dev", key: "autoDev", fn: scrapeAutoDev, timeout: 180_000 },
   { name: "Autotrader", key: "autotrader", fn: scrapeAutotrader, timeout: 180_000 },
   { name: "TrueCar", key: "truecar", fn: scrapeTrueCar, timeout: 60_000 },
@@ -80,12 +80,13 @@ const SOURCE_KEY_MAP: Record<string, string> = {
 };
 
 /** Outcome of one scraper run, used for logs and display only. */
-export type ScraperOutcome = "success" | "empty" | "error" | "timeout";
+export type ScraperOutcome = "success" | "empty" | "error" | "timeout" | "incomplete";
 
 /**
  * Run one scraper with a timeout. Each scraper pushes results into a shared
  * array as they arrive, so a timeout still returns the partial results.
  * A rejection is "error", zero results is "empty", a timeout is "timeout".
+ * A ScraperIncompleteError (page cap reached with pages left) is "incomplete".
  */
 export function withTimeout(
   runScraper: (partialResults: RawListing[]) => Promise<RawListing[]>,
@@ -122,6 +123,12 @@ export function withTimeout(
           clearTimeout(timer);
           const endMs = Date.now();
           const msg = String(err).slice(0, 500);
+          if (err instanceof ScraperIncompleteError) {
+            log(`[${name}] Incomplete: ${msg.slice(0, 200)}`);
+            onScraperStatus?.(name, { status: "done", count: partialResults.length, startedAt: 0, finishedAt: endMs, message: msg.slice(0, 200) });
+            resolve({ results: [...partialResults], outcome: "incomplete", error: msg, endMs });
+            return;
+          }
           log(`[${name}] Error: ${msg.slice(0, 200)}`);
           onScraperStatus?.(name, { status: "error", count: partialResults.length, startedAt: 0, finishedAt: endMs, message: msg.slice(0, 200) });
           resolve({ results: [...partialResults], outcome: "error", error: msg, endMs });
