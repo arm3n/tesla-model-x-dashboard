@@ -1,4 +1,4 @@
-import type { RawListing } from "./types.ts";
+import { ScraperTimeoutError, type RawListing } from "./types.ts";
 import { resolve, dirname } from "path";
 import { fileURLToPath } from "url";
 import { killProcessTree } from "./process-util.ts";
@@ -76,30 +76,43 @@ function parseItem(item: any): RawListing | null {
  * (nodriver / undetected Chrome) to bypass Akamai Bot Manager.
  * Extracts rich data from __PRELOADED_STATE__ across paginated results.
  */
+/** Injectable for tests: the command to run and the internal timeout. */
+export interface EdmundsDeps {
+  cmd: string[];
+  timeoutMs: number;
+}
+
+/**
+ * Exit codes from edmunds-fetch.py: 0 complete, 2 blocked, 4 pagination
+ * stopped before the last page, 5 page state missing. Any non-zero exit
+ * throws here after the streamed pages were already handed on.
+ */
 export async function scrapeEdmunds(
   onProgress?: (msg: string) => void,
   onPartialResults?: (batch: RawListing[]) => void,
+  deps: Partial<EdmundsDeps> = {},
 ): Promise<RawListing[]> {
+  const d: EdmundsDeps = { cmd: ["python", FETCH_SCRIPT], timeoutMs: 175_000, ...deps };
   const msg = "[Edmunds] Launching Python scraper (nodriver)...";
   console.log(msg);
   onProgress?.(msg);
 
-  const proc = Bun.spawn(["python", FETCH_SCRIPT], {
+  const proc = Bun.spawn(d.cmd, {
     cwd: PROJECT_ROOT,
     stdout: "pipe",
     stderr: "pipe",
     env: { ...process.env },
   });
 
-  // 175s timeout — kill subprocess tree (Python + Chrome children)
+  // Internal timeout — kill subprocess tree (Python + Chrome children)
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
     killProcessTree(proc.pid);
-    const tmsg = "[Edmunds] Timed out after 175s — killed subprocess tree";
+    const tmsg = `[Edmunds] Timed out after ${d.timeoutMs / 1000}s — killed subprocess tree`;
     console.error(tmsg);
     onProgress?.(tmsg);
-  }, 175_000);
+  }, d.timeoutMs);
 
   // Incrementally collect results from per-page streaming markers
   const results: RawListing[] = [];
@@ -108,6 +121,7 @@ export async function scrapeEdmunds(
   const stderrReader = proc.stderr.getReader();
   const stderrDecoder = new TextDecoder();
   let stderrBuf = "";
+  let lastStderr = "";
   const stderrDone = (async () => {
     try {
       while (true) {
@@ -121,12 +135,14 @@ export async function scrapeEdmunds(
           if (line) {
             console.log(line);
             onProgress?.(line);
+            if (line.startsWith("[Edmunds]")) lastStderr = line; // skip Python shutdown noise
           }
         }
       }
       if (stderrBuf.trim()) {
         console.log(stderrBuf.trim());
         onProgress?.(stderrBuf.trim());
+        if (stderrBuf.trim().startsWith("[Edmunds]")) lastStderr = stderrBuf.trim();
       }
     } catch {}
   })();
@@ -179,12 +195,18 @@ export async function scrapeEdmunds(
   })();
 
   await Promise.all([stderrDone, stdoutDone]);
-  await proc.exited;
+  const exitCode = await proc.exited;
   clearTimeout(timer);
 
   if (timedOut) {
-    console.log(`[Edmunds] Timed out but collected ${results.length} partial listings`);
-    return results; // return whatever we got before timeout
+    throw new ScraperTimeoutError(
+      `[Edmunds] Timed out after ${d.timeoutMs / 1000}s with ${results.length} partial listings`,
+    );
+  }
+  if (exitCode !== 0) {
+    throw new Error(
+      `[Edmunds] Fetcher exited with code ${exitCode} after ${results.length} listings: ${lastStderr.slice(0, 200)}`,
+    );
   }
 
   // Also check for the final bulk marker (backward compat)
@@ -207,7 +229,7 @@ export async function scrapeEdmunds(
   }
 
   if (results.length === 0) {
-    console.log("[Edmunds] 0 listings — likely blocked by Akamai");
+    console.log("[Edmunds] 0 listings");
   } else {
     console.log(`[Edmunds] Done — ${results.length} listings`);
   }

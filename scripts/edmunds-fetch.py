@@ -8,6 +8,10 @@ Pagination uses click-based "Next" navigation (not direct URL) to mimic
 human browsing and avoid Akamai rate-limiting.
 
 Outputs JSON array of inventory items to stdout between markers.
+
+Exit codes: 0 complete, 2 blocked, 4 pagination stopped before the last
+page (no Next link), 5 page state missing. Per-page markers already printed
+are flushed before a non-zero exit, so the caller keeps those pages.
 """
 
 import nodriver as uc
@@ -20,11 +24,12 @@ import random
 EXTRACT_STATE_JS = """
 (() => {
     const state = window.__PRELOADED_STATE__;
-    if (!state || !state.inventory) return JSON.stringify({items: [], total: 0, pages: 0});
+    if (!state) return JSON.stringify({missing: 'no __PRELOADED_STATE__'});
+    if (!state.inventory) return JSON.stringify({missing: 'no inventory (top-level keys: ' + Object.keys(state).slice(0, 15).join(',') + ')'});
 
     const sr = state.inventory.searchResults;
     const invs = sr?.inventories;
-    if (!invs) return JSON.stringify({items: [], total: 0, pages: 0});
+    if (!invs) return JSON.stringify({missing: 'no searchResults.inventories (inventory keys: ' + Object.keys(state.inventory).slice(0, 15).join(',') + ')'});
 
     const results = invs.results || [];
     const items = [];
@@ -162,6 +167,9 @@ async def extract_page_data(page, page_num, all_items, seen_vins):
         return None
 
     data = json.loads(result)
+    if data.get("missing"):
+        print(f"[Edmunds] Page state missing on page {page_num}: {data['missing']}", file=sys.stderr)
+        return None
     items = data.get("items", [])
     total_pages = data.get("pages", 1)
     total_count = data.get("total", 0)
@@ -197,7 +205,7 @@ async def main():
     print("[Edmunds] Launching undetected Chrome...", file=sys.stderr)
     browser = await uc.start(headless=False)
     try:
-        await _run(browser)
+        return await _run(browser)
     finally:
         try:
             browser.stop()
@@ -220,6 +228,7 @@ async def _run(browser):
     seen_vins = set()
     total_pages = 1
     consecutive_empty = 0
+    exit_code = 0
 
     # --- Page 1: direct URL navigation ---
     print("[Edmunds] Loading page 1...", file=sys.stderr)
@@ -236,11 +245,13 @@ async def _run(browser):
             print("__EDMUNDS_RESULTS_START__")
             print("[]")
             print("__EDMUNDS_RESULTS_END__")
-            return
+            return 2
 
     await human_scroll(page)
     result = await extract_page_data(page, 1, all_items, seen_vins)
-    if result:
+    if not result:
+        exit_code = 5
+    else:
         total_pages = result["total_pages"]
         total_count = result["total_count"]
         print(
@@ -263,6 +274,7 @@ async def _run(browser):
         next_href = await page.evaluate(CLICK_NEXT_JS)
         if next_href == "none":
             print(f"[Edmunds] No Next link on page {page_num - 1}, stopping", file=sys.stderr)
+            exit_code = 4
             break
 
         print(
@@ -300,9 +312,11 @@ async def _run(browser):
                 await asyncio.sleep(random.uniform(6, 10))
                 if await is_blocked(page):
                     print(f"[Edmunds] Still blocked after retry, stopping", file=sys.stderr)
+                    exit_code = 2
                     break
             else:
                 print(f"[Edmunds] Blocked on page {page_num}, no retries left", file=sys.stderr)
+                exit_code = 2
                 break
 
         await human_scroll(page)
@@ -311,6 +325,8 @@ async def _run(browser):
         if not result:
             consecutive_empty += 1
             if consecutive_empty >= 2:
+                print("[Edmunds] No page state for 2 pages, stopping", file=sys.stderr)
+                exit_code = 5
                 break
             continue
 
@@ -338,7 +354,10 @@ async def _run(browser):
     print("__EDMUNDS_RESULTS_START__")
     print(json.dumps(all_items))
     print("__EDMUNDS_RESULTS_END__")
+    return exit_code
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    code = asyncio.run(main())
+    sys.stdout.flush()
+    sys.exit(code or 0)
