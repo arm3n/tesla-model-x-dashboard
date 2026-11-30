@@ -51,10 +51,11 @@ describe("scrapeTesla exit handling", () => {
     expect(streamed.length).toBe(70);
   });
 
-  test("exit 3 after one page: page 1 is streamed, then it throws with the code and last stderr line", async () => {
+  test("exit 3 after one page: page 1 is streamed, then it throws with the code and last fetcher line (not shutdown noise)", async () => {
     const streamed: string[] = [];
+    const stderr = ["[Tesla] API error at offset 50: 503", "ValueError: I/O operation on closed pipe"].join(String.fromCharCode(10));
     const err = await scrapeTesla(undefined, (b) => streamed.push(...b.map((x) => x.vin)),
-      fake([50], 3, { stderr: "[Tesla] API error at offset 50: 503" })).catch((e) => e);
+      fake([50], 3, { stderr })).catch((e) => e);
     expect(err).toBeInstanceOf(Error);
     expect(String(err)).toContain("code 3");
     expect(String(err)).toContain("API error at offset 50");

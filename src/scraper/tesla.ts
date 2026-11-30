@@ -158,10 +158,10 @@ export async function scrapeTesla(
         while ((nlIdx = stderrBuf.indexOf("\n")) !== -1) {
           const line = stderrBuf.slice(0, nlIdx).trim();
           stderrBuf = stderrBuf.slice(nlIdx + 1);
-          if (line) { console.log(line); lastStderr = line; }
+          if (line) { console.log(line); if (line.startsWith("[Tesla]")) lastStderr = line; } // skip Python shutdown noise
         }
       }
-      if (stderrBuf.trim()) { console.log(stderrBuf.trim()); lastStderr = stderrBuf.trim(); }
+      if (stderrBuf.trim()) { console.log(stderrBuf.trim()); if (stderrBuf.trim().startsWith("[Tesla]")) lastStderr = stderrBuf.trim(); }
     } catch {}
   })();
 
