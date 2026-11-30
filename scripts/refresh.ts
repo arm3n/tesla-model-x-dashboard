@@ -18,7 +18,7 @@ import {
   markPossiblySold,
   clearPossiblySold,
 } from "../src/db.ts";
-import { ScraperIncompleteError, type RawListing } from "../src/scraper/types.ts";
+import { ScraperIncompleteError, ScraperTimeoutError, type RawListing } from "../src/scraper/types.ts";
 
 export type ProgressCallback = (msg: string) => void;
 export type ScraperStatusCallback = (name: string, status: ScraperStatus) => void;
@@ -127,6 +127,12 @@ export function withTimeout(
             log(`[${name}] Incomplete: ${msg.slice(0, 200)}`);
             onScraperStatus?.(name, { status: "done", count: partialResults.length, startedAt: 0, finishedAt: endMs, message: msg.slice(0, 200) });
             resolve({ results: [...partialResults], outcome: "incomplete", error: msg, endMs });
+            return;
+          }
+          if (err instanceof ScraperTimeoutError) {
+            log(`[${name}] Timed out: ${msg.slice(0, 200)}`);
+            onScraperStatus?.(name, { status: "timeout", count: partialResults.length, startedAt: 0, finishedAt: endMs, message: msg.slice(0, 200) });
+            resolve({ results: [...partialResults], outcome: "timeout", error: msg, endMs });
             return;
           }
           log(`[${name}] Error: ${msg.slice(0, 200)}`);

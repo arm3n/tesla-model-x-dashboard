@@ -1,4 +1,4 @@
-import type { RawListing } from "./types.ts";
+import { ScraperTimeoutError, type RawListing } from "./types.ts";
 import { decodeOptionCodes } from "../vin/option-codes.ts";
 import { resolve, dirname } from "path";
 import { fileURLToPath } from "url";
@@ -106,26 +106,39 @@ function parseItem(item: any): RawListing | null {
  * Scrapes Tesla's used Model X inventory using a Python subprocess
  * (nodriver / undetected Chrome) to bypass Akamai Bot Manager.
  */
+/** Injectable for tests: the command to run and the internal timeout. */
+export interface TeslaDeps {
+  cmd: string[];
+  timeoutMs: number;
+}
+
+/**
+ * Exit codes from tesla-fetch.py: 0 complete, 2 blocked by Akamai, 3 API
+ * error, 4 pagination stopped before the reported total. Any non-zero exit
+ * throws here after the streamed pages were already handed on.
+ */
 export async function scrapeTesla(
   _onProgress?: (msg: string) => void,
   onPartialResults?: (batch: RawListing[]) => void,
+  deps: Partial<TeslaDeps> = {},
 ): Promise<RawListing[]> {
+  const d: TeslaDeps = { cmd: ["python", FETCH_SCRIPT], timeoutMs: 175_000, ...deps };
   console.log("[Tesla] Launching Python scraper (nodriver)...");
 
-  const proc = Bun.spawn(["python", FETCH_SCRIPT], {
+  const proc = Bun.spawn(d.cmd, {
     cwd: PROJECT_ROOT,
     stdout: "pipe",
     stderr: "pipe",
     env: { ...process.env },
   });
 
-  // 175s timeout — kill subprocess tree (Python + Chrome children)
+  // Internal timeout — kill subprocess tree (Python + Chrome children)
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;
     killProcessTree(proc.pid);
-    console.error("[Tesla] Timed out after 175s — killed subprocess tree");
-  }, 175_000);
+    console.error(`[Tesla] Timed out after ${d.timeoutMs / 1000}s — killed subprocess tree`);
+  }, d.timeoutMs);
 
   // Incrementally collect results from per-page streaming markers
   const results: RawListing[] = [];
@@ -134,6 +147,7 @@ export async function scrapeTesla(
   const stderrReader = proc.stderr.getReader();
   const stderrDecoder = new TextDecoder();
   let stderrBuf = "";
+  let lastStderr = "";
   const stderrDone = (async () => {
     try {
       while (true) {
@@ -144,10 +158,10 @@ export async function scrapeTesla(
         while ((nlIdx = stderrBuf.indexOf("\n")) !== -1) {
           const line = stderrBuf.slice(0, nlIdx).trim();
           stderrBuf = stderrBuf.slice(nlIdx + 1);
-          if (line) console.log(line);
+          if (line) { console.log(line); lastStderr = line; }
         }
       }
-      if (stderrBuf.trim()) console.log(stderrBuf.trim());
+      if (stderrBuf.trim()) { console.log(stderrBuf.trim()); lastStderr = stderrBuf.trim(); }
     } catch {}
   })();
 
@@ -197,12 +211,18 @@ export async function scrapeTesla(
   })();
 
   await Promise.all([stderrDone, stdoutDone]);
-  await proc.exited;
+  const exitCode = await proc.exited;
   clearTimeout(timer);
 
   if (timedOut) {
-    console.log(`[Tesla] Timed out but collected ${results.length} partial listings`);
-    return results;
+    throw new ScraperTimeoutError(
+      `[Tesla] Timed out after ${d.timeoutMs / 1000}s with ${results.length} partial listings`,
+    );
+  }
+  if (exitCode !== 0) {
+    throw new Error(
+      `[Tesla] Fetcher exited with code ${exitCode} after ${results.length} listings: ${lastStderr.slice(0, 200)}`,
+    );
   }
 
   // Fallback: check for final bulk marker
@@ -222,7 +242,7 @@ export async function scrapeTesla(
   }
 
   if (results.length === 0) {
-    console.log("[Tesla] 0 listings — likely blocked by Akamai");
+    console.log("[Tesla] 0 listings");
   } else {
     console.log(`[Tesla] Done — ${results.length} listings`);
   }

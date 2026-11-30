@@ -4,6 +4,10 @@ Uses the inventory API v4 endpoint instead of DOM scraping for reliability.
 nodriver handles Akamai Bot Manager; the browser's fetch calls the API.
 
 Outputs JSON array of inventory items to stdout between markers.
+
+Exit codes: 0 complete, 2 blocked by Akamai, 3 API error, 4 pagination
+stopped before the reported total. Per-page markers already printed are
+flushed before a non-zero exit, so the caller keeps those pages.
 """
 
 import nodriver as uc
@@ -75,7 +79,7 @@ async def main():
     print("[Tesla] Launching undetected Chrome...", file=sys.stderr)
     browser = await uc.start(headless=False)
     try:
-        await _run(browser)
+        return await _run(browser)
     finally:
         try:
             browser.stop()
@@ -102,13 +106,14 @@ async def _run(browser):
     if not title or "Access Denied" in title or "Pardon" in title:
         print("[Tesla] Blocked by Akamai", file=sys.stderr)
         print("__TESLA_RESULTS_START__\n[]\n__TESLA_RESULTS_END__")
-        return
+        return 2
 
     # Fetch inventory via API with pagination
     all_listings = []
     offset = 0
     total = None
     batch_size = 50
+    exit_code = 0
 
     print("[Tesla] Fetching inventory via API (2023-2026 only)...", file=sys.stderr)
 
@@ -118,6 +123,7 @@ async def _run(browser):
         if not data or "error" in data:
             err = data.get("error", "unknown") if data else "no response"
             print(f"[Tesla] API error at offset {offset}: {err}", file=sys.stderr)
+            exit_code = 3
             break
 
         if total is None:
@@ -127,6 +133,9 @@ async def _run(browser):
 
         results = data.get("results", [])
         if not results:
+            if offset < total:
+                print(f"[Tesla] Empty page at offset {offset} before total {total}", file=sys.stderr)
+                exit_code = 4
             break
 
         all_listings.extend(results)
@@ -150,7 +159,7 @@ async def _run(browser):
     if not all_listings:
         print("[Tesla] 0 listings from API", file=sys.stderr)
         print("__TESLA_RESULTS_START__\n[]\n__TESLA_RESULTS_END__")
-        return
+        return exit_code
 
     # Log samples
     for item in all_listings[:3]:
@@ -171,7 +180,10 @@ async def _run(browser):
     print("__TESLA_RESULTS_START__")
     print(json.dumps(all_listings))
     print("__TESLA_RESULTS_END__")
+    return exit_code
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    code = asyncio.run(main())
+    sys.stdout.flush()
+    sys.exit(code or 0)

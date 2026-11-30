@@ -68,3 +68,14 @@ export class ScraperIncompleteError extends Error {
     this.name = "ScraperIncompleteError";
   }
 }
+
+/**
+ * Thrown by a subprocess scraper whose own internal timer fired and killed
+ * the process. Results it already streamed are kept; the log shows "timeout".
+ */
+export class ScraperTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ScraperTimeoutError";
+  }
+}
