@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from "fs
 import { tmpdir } from "os";
 import { join } from "path";
 import { getDb, closeDb, getScraperLogs } from "../src/db.ts";
-import { refresh, type ScraperDef } from "../scripts/refresh.ts";
+import { refresh, type ScraperDef, type ScraperStatus } from "../scripts/refresh.ts";
 import { runScraperInNode, type NodeRunnerOpts } from "../src/scraper/run-in-node.ts";
 import { ScraperIncompleteError, ScraperTimeoutError } from "../src/scraper/types.ts";
 
@@ -139,6 +139,15 @@ describe("Node runner through refresh()", () => {
     expect(count()).toBe(25);
     expect(status().status).toBe("timeout");
   }, 15_000);
+
+  test("exit 6: forwarded cars are saved, log and progress say incomplete", async () => {
+    const f = fake([10], 6);
+    const calls: ScraperStatus[] = [];
+    await refresh(undefined, undefined, (name, s) => { if (name === "TrueCar") calls.push(s); }, { scrapers: [def(f.opts)] });
+    expect(count()).toBe(10);
+    expect(status().status).toBe("incomplete");
+    expect(calls[calls.length - 1]!.status).toBe("incomplete");
+  });
 
   test("healthy control: a full run logs success", async () => {
     const f = fake([30, 15], 0, { final: true });

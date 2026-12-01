@@ -24,7 +24,7 @@ export type ProgressCallback = (msg: string) => void;
 export type ScraperStatusCallback = (name: string, status: ScraperStatus) => void;
 
 export interface ScraperStatus {
-  status: "pending" | "running" | "done" | "timeout" | "error";
+  status: "pending" | "running" | "done" | "timeout" | "error" | "incomplete";
   count: number;
   startedAt: number;
   finishedAt?: number;
@@ -125,7 +125,7 @@ export function withTimeout(
           const msg = String(err).slice(0, 500);
           if (err instanceof ScraperIncompleteError) {
             log(`[${name}] Incomplete: ${msg.slice(0, 200)}`);
-            onScraperStatus?.(name, { status: "done", count: partialResults.length, startedAt: 0, finishedAt: endMs, message: msg.slice(0, 200) });
+            onScraperStatus?.(name, { status: "incomplete", count: partialResults.length, startedAt: 0, finishedAt: endMs, message: msg.slice(0, 200) });
             resolve({ results: [...partialResults], outcome: "incomplete", error: msg, endMs });
             return;
           }
@@ -407,8 +407,22 @@ export async function refreshVins(
           if (outcome === "not_found" && vinSet.has(vin.toUpperCase())) edmundsNotFound.add(vin.toUpperCase());
         }
         const durationMs = Date.now() - startMs;
-        onScraperStatus?.(name, { status: "done", count: sourceRaw.length, startedAt: startMs, finishedAt: Date.now() });
-        logEntries.push({ scraper: name, sourceKey, requested, raw: sourceRaw, status: sourceRaw.length > 0 ? "success" : "empty", durationMs });
+        // A VIN the fetcher never answered (blocked or unchecked) makes the run
+        // incomplete; a timeout or failed run says so first.
+        const byVin = new Map([...vdp.outcomes].map(([v, o]) => [v.toUpperCase(), o] as const));
+        const notChecked = [...vinSet].filter((v) => {
+          const o = byVin.get(v);
+          return o !== "found" && o !== "not_found";
+        }).length;
+        let status: ScraperOutcome;
+        let reason: string | undefined;
+        if (vdp.timedOut) { status = "timeout"; reason = vdp.error ?? "Timed out"; }
+        else if (vdp.error) { status = "error"; reason = vdp.error; }
+        else if (notChecked > 0) { status = "incomplete"; reason = `${notChecked} of ${vinSet.size} VINs not checked`; }
+        else status = sourceRaw.length > 0 ? "success" : "empty";
+        const progress = status === "success" || status === "empty" ? "done" : status;
+        onScraperStatus?.(name, { status: progress, count: sourceRaw.length, startedAt: startMs, finishedAt: Date.now(), message: reason });
+        logEntries.push({ scraper: name, sourceKey, requested, raw: sourceRaw, status, durationMs, error: reason });
         log(`[Edmunds] VDP re-scrape: ${sourceRaw.length}/${sourceVins.length} VIN(s) updated`);
       } catch (err) {
         const durationMs = Date.now() - startMs;
@@ -440,7 +454,7 @@ export async function refreshVins(
       const durationMs = run.endMs - startMs;
       const status: ScraperOutcome = run.outcome === "success" && matched.length === 0 ? "empty" : run.outcome;
       onScraperStatus?.(name, {
-        status: run.outcome === "error" ? "error" : run.outcome === "timeout" ? "timeout" : "done",
+        status: run.outcome === "error" || run.outcome === "timeout" || run.outcome === "incomplete" ? run.outcome : "done",
         count: matched.length, startedAt: startMs, finishedAt: Date.now(), message: run.error,
       });
       logEntries.push({ scraper: name, sourceKey, requested, raw: matched, status, durationMs, error: run.error });

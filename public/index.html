@@ -1200,6 +1200,7 @@
           running: '<span class="spinner spinner-sm"></span>',
           done: '<span style="color:#3fb950">&#10003;</span>',
           timeout: '<span style="color:#d29922">&#9888;</span>',
+          incomplete: '<span style="color:#d29922" title="Incomplete">&#9888;</span>',
           error: '<span style="color:#f85149">&#10007;</span>',
         };
         const icon = icons[s.status] || icons.pending;
@@ -1825,6 +1826,7 @@
         case 'success': return e.rawCount > 0 ? ['log-ok', 'OK'] : ['log-zero', 'OK (0)'];
         case 'empty': return ['log-warn', 'EMPTY'];
         case 'timeout': return ['log-err', `TIMEOUT (${e.rawCount})`];
+        case 'incomplete': return ['log-warn', `INCOMPLETE (${e.rawCount})`];
         case 'unchecked': return ['log-warn', 'UNCHECKED'];
         case 'skipped': return ['log-zero', 'SKIPPED'];
         case 'disabled': return ['log-zero', 'DISABLED'];

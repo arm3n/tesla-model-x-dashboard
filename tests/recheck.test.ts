@@ -4,9 +4,10 @@ import { describe, test, expect, beforeEach, afterAll } from "bun:test";
 import { mkdtempSync, rmSync, readFileSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join, resolve } from "path";
-import { getDb, closeDb, upsertListings, markPossiblySold } from "../src/db.ts";
-import { refreshVins, type ScraperDef, type EdmundsVdpRunner } from "../scripts/refresh.ts";
-import { parseVdpOutput } from "../src/scraper/edmunds.ts";
+import { getDb, closeDb, upsertListings, markPossiblySold, getScraperLogs } from "../src/db.ts";
+import { refreshVins, type ScraperDef, type EdmundsVdpRunner, type ScraperStatus } from "../scripts/refresh.ts";
+import { parseVdpOutput, scrapeEdmundsVdp } from "../src/scraper/edmunds.ts";
+import { ScraperIncompleteError } from "../src/scraper/types.ts";
 import type { Listing, RawListing } from "../src/scraper/types.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "tmxd-recheck-"));
@@ -237,5 +238,109 @@ describe("note lifecycle", () => {
     const r2 = await refreshVins(edmundsReq(A), undefined, undefined, { scrapers: noScrapers, edmundsVdp: vdpStub(result(A)) });
     expect(r2.outcomes.get(A)).toBe("found");
     expect(row(A).possiblySold).toBeNull();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// R4: the real scrapeEdmundsVdp runs a fake fetcher process (a temp .js file
+// run by bun) that prints markers and stderr, then exits with a code or hangs.
+let fakeN = 0;
+function fakeVdp(stdout: string, opts: { code?: number; stderr?: string; hang?: boolean; timeoutMs?: number } = {}): EdmundsVdpRunner {
+  const file = join(TMP, `vdp${++fakeN}.js`);
+  writeFileSync(file, `
+process.stdout.write(${JSON.stringify(stdout)});
+${opts.stderr ? `process.stderr.write(${JSON.stringify(opts.stderr + "\n")});` : ""}
+${opts.hang ? "setInterval(() => {}, 1000);" : `process.stdout.write("", () => process.exit(${opts.code ?? 0}));`}
+`);
+  return (vins, onProgress) => scrapeEdmundsVdp(vins, onProgress, { cmd: [process.execPath, file], timeoutMs: opts.timeoutMs ?? 30_000 });
+}
+
+describe("re-check status from the Edmunds per-VIN run", () => {
+  async function run(vdp: EdmundsVdpRunner, vins = [A, B]) {
+    upsertListings(vins.map((v) => listing(v.toUpperCase())));
+    const calls: ScraperStatus[] = [];
+    await refreshVins(edmundsReq(...vins), undefined, (name, s) => { if (name === "edmunds") calls.push(s); }, { scrapers: noScrapers, edmundsVdp: vdp });
+    const log = getScraperLogs(5).find((l) => l.source === "edmunds")!;
+    return { progress: calls[calls.length - 1]!, log };
+  }
+
+  test("a timeout: log and progress say timeout, with the configured time", async () => {
+    const r = await run(fakeVdp(result(A), { hang: true, timeoutMs: 1500 }));
+    expect(r.log.status).toBe("timeout");
+    expect(r.log.errorMessage).toStartWith("Timed out after 1.5s");
+    expect(r.progress.status).toBe("timeout");
+    expect(r.progress.message).toBe("Timed out after 1.5s");
+  }, 15_000);
+
+  test("a non-zero exit with stderr: error naming the last stderr line", async () => {
+    const r = await run(fakeVdp(result(A), { code: 3, stderr: "[Edmunds VDP] Chrome crashed" }));
+    expect(r.log.status).toBe("error");
+    expect(r.log.errorMessage).toStartWith("[Edmunds VDP] Chrome crashed");
+    expect(r.progress.status).toBe("error");
+    expect(r.progress.message).toBe("[Edmunds VDP] Chrome crashed");
+  });
+
+  test("a non-zero exit without stderr: error naming the exit code", async () => {
+    const r = await run(fakeVdp(result(A) + result(B), { code: 2 }));
+    expect(r.log.status).toBe("error");
+    expect(r.log.errorMessage).toStartWith("fetcher exited with code 2");
+    expect(r.progress.status).toBe("error");
+  });
+
+  test("the fetcher cannot start: error", async () => {
+    const vdp: EdmundsVdpRunner = (vins, p) => scrapeEdmundsVdp(vins, p, { cmd: [join(TMP, "no-such-program.exe")] });
+    const r = await run(vdp);
+    expect(r.log.status).toBe("error");
+    expect(r.log.errorMessage).toMatch(/^Could not start fetcher/);
+    expect(r.progress.status).toBe("error");
+  });
+
+  test("one VIN blocked: incomplete, 1 of 2 VINs not checked", async () => {
+    const r = await run(fakeVdp(result(A) + blocked(B)));
+    expect(r.log.status).toBe("incomplete");
+    expect(r.log.errorMessage).toStartWith("1 of 2 VINs not checked");
+    expect(r.progress.status).toBe("incomplete");
+    expect(r.progress.message).toBe("1 of 2 VINs not checked");
+  });
+
+  test("one VIN never answered (unchecked): incomplete", async () => {
+    const r = await run(fakeVdp(notFound(A)));
+    expect(r.log.status).toBe("incomplete");
+    expect(r.progress.message).toBe("1 of 2 VINs not checked");
+  });
+
+  test("control: all found -> log success, progress done", async () => {
+    const r = await run(fakeVdp(result(A) + result(B)));
+    expect(r.log.status).toBe("success");
+    expect(r.log.errorMessage).toBeNull();
+    expect(r.progress.status).toBe("done");
+  });
+
+  test("control: all not_found -> log empty, progress done", async () => {
+    const r = await run(fakeVdp(notFound(A) + notFound(B)));
+    expect(r.log.status).toBe("empty");
+    expect(r.progress.status).toBe("done");
+  });
+
+  test("control: the same VIN asked twice in different case counts once", async () => {
+    const r = await run(fakeVdp(result(A)), [A, A.toLowerCase()]);
+    expect(r.log.status).toBe("success");
+    expect(r.progress.status).toBe("done");
+  });
+
+  test("control: a runner reporting lower-case VIN keys still counts them as answered", async () => {
+    const lower: EdmundsVdpRunner = async () => ({ listings: [raw(A), raw(B)], outcomes: new Map([[A.toLowerCase(), "found" as const], [B.toLowerCase(), "found" as const]]) });
+    const r = await run(lower);
+    expect(r.log.status).toBe("success");
+    expect(r.progress.status).toBe("done");
+  });
+
+  test("a non-Edmunds re-check that stops incomplete shows progress incomplete", async () => {
+    upsertListings([listing(A, { source: "tesla" })]);
+    const calls: ScraperStatus[] = [];
+    const scrapers: ScraperDef[] = [{ name: "Stub Tesla", key: "tesla", timeout: 5000, fn: async () => { throw new ScraperIncompleteError("[Stub] stopped at the cap"); } }];
+    await refreshVins([{ vin: A, year: 2024, source: "tesla" }], undefined, (_n, s) => calls.push(s), { scrapers, edmundsVdp: vdpStub("") });
+    expect(calls[calls.length - 1]!.status).toBe("incomplete");
+    expect(calls[calls.length - 1]!.message).toContain("stopped at the cap");
   });
 });

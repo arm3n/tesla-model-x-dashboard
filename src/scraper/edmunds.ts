@@ -243,6 +243,16 @@ export type VdpOutcome = "found" | "not_found" | "blocked" | "unchecked";
 export interface VdpResult {
   listings: RawListing[];
   outcomes: Map<string, VdpOutcome>;
+  /** The fetcher was killed at the timeout (takes precedence over `error`). */
+  timedOut?: boolean;
+  /** Why the run failed: spawn failure, timeout, or a non-zero exit's last stderr line. */
+  error?: string;
+}
+
+/** Injectable for tests: the command to run and the timeout. */
+export interface VdpDeps {
+  cmd: string[];
+  timeoutMs: number;
 }
 
 const RESULT_START = "__VDP_RESULT__";
@@ -305,11 +315,13 @@ export function parseVdpOutput(requestedVins: string[], stdout: string): VdpResu
 export async function scrapeEdmundsVdp(
   vins: { vin: string; year: number }[],
   onProgress?: (msg: string) => void,
+  deps: Partial<VdpDeps> = {},
 ): Promise<VdpResult> {
   const requested = vins.map(v => v.vin.toUpperCase());
   if (vins.length === 0) return { listings: [], outcomes: new Map() };
 
   const VDP_SCRIPT = resolve(PROJECT_ROOT, "scripts/edmunds-vdp-fetch.py");
+  const d: VdpDeps = { cmd: ["python", VDP_SCRIPT], timeoutMs: 120_000, ...deps };
   const args = vins.map(v => `${v.vin}:${v.year}`);
   const msg = `[Edmunds VDP] Launching nodriver for ${vins.length} VIN(s)...`;
   console.log(msg);
@@ -317,26 +329,29 @@ export async function scrapeEdmundsVdp(
 
   let proc: ReturnType<typeof Bun.spawn>;
   try {
-    proc = Bun.spawn(["python", VDP_SCRIPT, ...args], {
+    proc = Bun.spawn([...d.cmd, ...args], {
       cwd: PROJECT_ROOT,
       stdout: "pipe",
       stderr: "pipe",
       env: { ...process.env },
     });
   } catch (err) {
-    onProgress?.(`[Edmunds VDP] Could not start fetcher: ${err}`);
-    return parseVdpOutput(requested, "");
+    const error = `Could not start fetcher: ${String(err).slice(0, 200)}`;
+    onProgress?.(`[Edmunds VDP] ${error}`);
+    return { ...parseVdpOutput(requested, ""), error };
   }
 
-  // 120s timeout — kill subprocess tree (Python + Chrome children)
+  // Timeout — kill subprocess tree (Python + Chrome children)
   let timedOut = false;
+  const timeoutMsg = `Timed out after ${d.timeoutMs / 1000}s`;
   const timer = setTimeout(() => {
     timedOut = true;
     killProcessTree(proc.pid);
-    const tmsg = "[Edmunds VDP] Timed out after 120s — killed subprocess tree";
+    const tmsg = `[Edmunds VDP] ${timeoutMsg} — killed subprocess tree`;
     console.error(tmsg);
     onProgress?.(tmsg);
-  }, 120_000);
+  }, d.timeoutMs);
+  let lastStderr = "";
 
   // Stream stderr for progress
   const stderrReader = (proc.stderr as ReadableStream<Uint8Array>).getReader();
@@ -353,12 +368,14 @@ export async function scrapeEdmundsVdp(
           const line = stderrBuf.slice(0, nlIdx).trim();
           stderrBuf = stderrBuf.slice(nlIdx + 1);
           if (line) {
+            lastStderr = line;
             console.log(line);
             onProgress?.(line);
           }
         }
       }
       if (stderrBuf.trim()) {
+        lastStderr = stderrBuf.trim();
         console.log(stderrBuf.trim());
         onProgress?.(stderrBuf.trim());
       }
@@ -380,10 +397,16 @@ export async function scrapeEdmundsVdp(
   })();
 
   await Promise.all([stderrDone, stdoutDone]);
-  await proc.exited;
+  const exitCode = await proc.exited;
   clearTimeout(timer);
 
-  const result = parseVdpOutput(requested, stdout);
+  const result: VdpResult = parseVdpOutput(requested, stdout);
+  if (timedOut) {
+    result.timedOut = true;
+    result.error = timeoutMsg;
+  } else if (exitCode !== 0) {
+    result.error = (lastStderr || `fetcher exited with code ${exitCode}`).slice(0, 200);
+  }
   const unchecked = [...result.outcomes.values()].filter(o => o === "unchecked").length;
   const summary = timedOut
     ? `[Edmunds VDP] Timed out: ${result.listings.length} found, ${unchecked} unchecked`
