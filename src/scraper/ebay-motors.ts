@@ -119,7 +119,8 @@ function getAspect(aspects: EbayAspect[], ...names: string[]): string {
  *   requests are counted, and the run throws after the last batch if any
  *   failed, so the log says error instead of a quiet success.
  * - A car whose VIN year is before MODEL_YEARS.min, or not decodable (a Tesla
- *   VIN from 2021 or earlier), is skipped: eBay's Year filter uses the
+ *   VIN from 2021 or earlier, or a placeholder VIN such as all zeros), is
+ *   skipped: eBay's Year filter uses the
  *   seller-entered year, which is often wrong. A skipped car is neither a
  *   result nor a failure; a run where every car is skipped returns [].
  */
@@ -302,7 +303,7 @@ export async function scrapeEbayMotors(
     await fetchDetails(items);
     log(`[eBay] Details: ${searchCount} fetched, ${results.length} kept`);
     if (oldSkipped > 0) {
-      log(`[eBay] Skipped ${oldSkipped} listings with a VIN year before ${MODEL_YEARS.min}`);
+      log(`[eBay] Skipped ${oldSkipped} listings with a VIN year before ${MODEL_YEARS.min} or not decodable`);
     }
 
     if (!data.next || searchCount >= data.total) break;

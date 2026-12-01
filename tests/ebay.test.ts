@@ -195,19 +195,33 @@ describe("4f: VIN year filter", () => {
   const skipLines = (logs: string[]) => logs.filter((m) => m.includes("Skipped"));
 
   test("old and undecodable VIN years are skipped; 2023, 2027, 2028 and lower-case VINs are kept; the skip count runs across pages", async () => {
-    // page 1: H (2017), P (2023), V (2027); page 2: N (2022), W (2028), lower-case p (2023)
-    const vins = [vinYr("H", 0), vinYr("P", 1), vinYr("V", 2), vinYr("N", 3), vinYr("W", 4), vinYr("P", 5).toLowerCase()];
-    const api = fakeApi(6, 3, { vinOf: (i) => vins[i]! });
+    // page 1: H (2017), P (2023), V (2027); page 2: N (2022), W (2028), lower-case p (2023);
+    // page 3: R, S, T (no skips; the running total is still reported)
+    const vins = [vinYr("H", 0), vinYr("P", 1), vinYr("V", 2), vinYr("N", 3), vinYr("W", 4), vinYr("P", 5).toLowerCase(),
+      vinYr("R", 6), vinYr("S", 7), vinYr("T", 8)];
+    const api = fakeApi(9, 3, { vinOf: (i) => vins[i]! });
     const logs: string[] = [];
     const streamed: string[] = [];
     const r = await scrapeEbayMotors((m) => logs.push(m), (b) => streamed.push(...b.map((x) => x.vin)), api.deps);
-    const kept = [vinYr("P", 1), vinYr("V", 2), vinYr("W", 4), vinYr("P", 5)];
+    const kept = [vinYr("P", 1), vinYr("V", 2), vinYr("W", 4), vinYr("P", 5), vinYr("R", 6), vinYr("S", 7), vinYr("T", 8)];
     expect(r.map((x) => x.vin)).toEqual(kept);
     expect(streamed).toEqual(kept);
     expect(skipLines(logs)).toEqual([
-      "[eBay] Skipped 1 listings with a VIN year before 2023",
-      "[eBay] Skipped 2 listings with a VIN year before 2023",
+      "[eBay] Skipped 1 listings with a VIN year before 2023 or not decodable",
+      "[eBay] Skipped 2 listings with a VIN year before 2023 or not decodable",
+      "[eBay] Skipped 2 listings with a VIN year before 2023 or not decodable",
     ]);
+    // The count lines count kept cars, not every car with a VIN.
+    expect(logs).toContain("[eBay] Details: 9 fetched, 7 kept");
+    expect(logs).toContain("[eBay] Done — 7 listings kept");
+  });
+
+  test("a placeholder VIN (all zeros) is skipped as not decodable", async () => {
+    const api = fakeApi(2, 200, { vinOf: (i) => (i === 0 ? "00000000000000000" : vinYr("T", 1)), yearOf: () => "2026" });
+    const logs: string[] = [];
+    const r = await scrapeEbayMotors((m) => logs.push(m), undefined, api.deps);
+    expect(r.map((x) => x.vin)).toEqual([vinYr("T", 1)]);
+    expect(skipLines(logs)).toEqual(["[eBay] Skipped 1 listings with a VIN year before 2023 or not decodable"]);
   });
 
   test("the VIN decides, not the seller's Year aspect", async () => {
