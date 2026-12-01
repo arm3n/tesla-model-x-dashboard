@@ -122,6 +122,9 @@ describe("scrapeEbayMotors", () => {
     ["a number body", () => json(5)],
     ["a string body", () => json("oops")],
     ["non-list localizedAspects", () => json({ localizedAspects: "bad" })],
+    ["a null aspect entry", () => json({ localizedAspects: [null] })],
+    ["an aspect without a string name", () => json({ localizedAspects: [{ value: "x" }] })],
+    ["an aspect with a non-string value", () => json({ localizedAspects: [{ name: "VIN", value: 17 }] })],
   ])("%s from a detail request counts as a failed detail, not a VIN-less car", async (_name, body) => {
     const api = fakeApi(2, 200, { onDetail: (i) => (i === 1 ? (body as () => Response)() : null) });
     const streamed: string[] = [];

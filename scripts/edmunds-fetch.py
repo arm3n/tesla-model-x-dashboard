@@ -375,7 +375,7 @@ async def _run(browser):
     # was not reached means pages were lost. Healthy runs can fall a little
     # short (VIN-less or repeated promoted rows) while every page brings new
     # items, so the check only applies after a zero-new page.
-    if saw_zero_new and len(all_items) < total_count:
+    if FAIL["code"] == 0 and saw_zero_new and len(all_items) < total_count:
         fail(4, f"short: {len(all_items)} of {total_count}")
 
     # Log samples

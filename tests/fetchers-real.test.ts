@@ -208,6 +208,7 @@ describe("edmunds-fetch.py", () => {
     const r = await run("edmunds", { total: 6, pages: [p(0, 2), p(0, 2), p(0, 2)] });
     expectError(r, 4, /FAILED: No new items for 2 pages at page 3: short: 2 of 6/);
     expect(r.cars.length).toBe(2);
+    expect(r.stderr).not.toContain("[Edmunds] short:"); // no second, redundant reason line
   });
 
   test("the same stall on a 4-page search stops early: short count", async () => {

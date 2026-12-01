@@ -179,6 +179,14 @@ export async function scrapeEbayMotors(
             if (aspects !== undefined && !Array.isArray(aspects)) {
               return { item, aspects: [] as EbayAspect[], failed: true };
             }
+            // A malformed aspect would throw later, outside this try, and
+            // drop the rest of the batch; count it as this item's failure.
+            const badAspect = (a: unknown) =>
+              !a || typeof a !== "object" || typeof (a as EbayAspect).name !== "string" ||
+              ((a as EbayAspect).value !== undefined && typeof (a as EbayAspect).value !== "string");
+            if (aspects?.some(badAspect)) {
+              return { item, aspects: [] as EbayAspect[], failed: true };
+            }
             return { item, aspects: aspects ?? [], failed: false };
           } catch {
             return { item, aspects: [] as EbayAspect[], failed: true };

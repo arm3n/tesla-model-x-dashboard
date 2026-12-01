@@ -273,7 +273,7 @@ describe("re-check status from the Edmunds per-VIN run", () => {
   }, 15_000);
 
   test("a non-zero exit with stderr: error naming the last stderr line", async () => {
-    const r = await run(fakeVdp(result(A), { code: 3, stderr: "[Edmunds VDP] Chrome crashed" }));
+    const r = await run(fakeVdp(result(A), { code: 3, stderr: "[Edmunds VDP] Launching...\n[Edmunds VDP] Chrome crashed\n\n" }));
     expect(r.log.status).toBe("error");
     expect(r.log.errorMessage).toStartWith("[Edmunds VDP] Chrome crashed");
     expect(r.progress.status).toBe("error");
