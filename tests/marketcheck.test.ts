@@ -73,18 +73,40 @@ describe("scrapeMarketCheck paging", () => {
     expect(api.calls.map((c) => c.start)).toEqual([0, 100, 200]);
   });
 
-  test("stops on an empty page", async () => {
+  test("an empty page before num_found stops with ScraperIncompleteError, after streaming", async () => {
     const api = fakeApi(500, 100, (page) => (page === 3 ? json({ num_found: 500, listings: [] }) : null));
-    const r = await scrapeMarketCheck(undefined, undefined, api.deps);
-    expect(r.length).toBe(200);
+    const streamed: string[] = [];
+    const err = await scrapeMarketCheck(undefined, (b) => streamed.push(...b.map((x) => x.vin)), api.deps).catch((e) => e);
+    expect(err).toBeInstanceOf(ScraperIncompleteError);
+    expect(String(err)).toContain("offset 200 of 500");
+    expect(streamed.length).toBe(200);
     expect(api.calls.length).toBe(3);
   });
 
-  test("stops on a page with no new VINs", async () => {
+  test("a page with no new VINs before num_found stops with ScraperIncompleteError", async () => {
     const api = fakeApi(500, 100, (page) => (page === 2 ? json({ num_found: 500, listings: [item(0), item(1)] }) : null));
-    const r = await scrapeMarketCheck(undefined, undefined, api.deps);
-    expect(r.length).toBe(100);
+    const streamed: string[] = [];
+    const err = await scrapeMarketCheck(undefined, (b) => streamed.push(...b.map((x) => x.vin)), api.deps).catch((e) => e);
+    expect(err).toBeInstanceOf(ScraperIncompleteError);
+    expect(streamed.length).toBe(100);
     expect(api.calls.length).toBe(2);
+  });
+
+  // Repeated rows never count toward the total: the stop test uses the
+  // stopping page's own offset (100), so 100 < 200 is incomplete.
+  test.each([200, 150])("total %p: page 2 repeats page 1's 100 cars -> incomplete", async (total) => {
+    const page1 = Array.from({ length: 100 }, (_, k) => item(k));
+    const api = fakeApi(total, 100, (page) => (page === 2 ? json({ num_found: total, listings: page1 }) : null));
+    const err = await scrapeMarketCheck(undefined, undefined, api.deps).catch((e) => e);
+    expect(err).toBeInstanceOf(ScraperIncompleteError);
+    expect(String(err)).toContain(`offset 100 of ${total}`);
+  });
+
+  test("num_found 0 on page 1 is an empty run, not incomplete", async () => {
+    const api = fakeApi(0, 100);
+    const r = await scrapeMarketCheck(undefined, undefined, api.deps);
+    expect(r.length).toBe(0);
+    expect(api.calls.length).toBe(1);
   });
 
   test(`stops at ${MAX_PAGES} pages with ScraperIncompleteError, after streaming them`, async () => {
@@ -130,6 +152,35 @@ describe("MarketCheck through refresh()", () => {
     expect(log.status).toBe("error");
     expect(log.rawCount).toBe(100);
     expect(log.errorMessage).toContain("503");
+  });
+
+  test("total 200, page 2 repeats page 1: 100 cars saved and the log says incomplete", async () => {
+    const page1 = Array.from({ length: 100 }, (_, k) => item(k));
+    const api = fakeApi(200, 100, (page) => (page === 2 ? json({ num_found: 200, listings: page1 }) : null));
+    await refresh(undefined, undefined, undefined, { scrapers: [def(api.deps)] });
+    expect(count()).toBe(100);
+    expect(status().status).toBe("incomplete");
+    expect(status().rawCount).toBe(100);
+  });
+
+  test("empty page 2 before total: page-1 cars saved and the log says incomplete", async () => {
+    const api = fakeApi(300, 100, (page) => (page === 2 ? json({ num_found: 300, listings: [] }) : null));
+    await refresh(undefined, undefined, undefined, { scrapers: [def(api.deps)] });
+    expect(count()).toBe(100);
+    expect(status().status).toBe("incomplete");
+  });
+
+  test("healthy control through refresh(): a complete run logs success", async () => {
+    const api = fakeApi(250, 100);
+    await refresh(undefined, undefined, undefined, { scrapers: [def(api.deps)] });
+    expect(count()).toBe(250);
+    expect(status().status).toBe("success");
+  });
+
+  test("zero results through refresh() log empty", async () => {
+    const api = fakeApi(0, 100);
+    await refresh(undefined, undefined, undefined, { scrapers: [def(api.deps)] });
+    expect(status().status).toBe("empty");
   });
 
   test("page cap: streamed cars are saved and the log says incomplete", async () => {

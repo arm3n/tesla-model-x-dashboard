@@ -94,7 +94,8 @@ function toRaw(item: MarketCheckListing): RawListing {
  * - The offset advances by the rows actually returned (the API may return
  *   fewer than requested).
  * - Paging stops at num_found, on an empty page, on a page with no new VINs,
- *   or after MAX_PAGES (then it throws ScraperIncompleteError).
+ *   or after MAX_PAGES. An empty or no-new-VIN page before num_found, or the
+ *   page cap, throws ScraperIncompleteError (after streaming).
  * - Each page is streamed through onPartialResults before anything can throw,
  *   so an HTTP error on a later page keeps the earlier pages.
  * - Any HTTP error throws, including on page 1.
@@ -149,7 +150,16 @@ export async function scrapeMarketCheck(
     const data = (await res.json()) as MarketCheckResponse;
     const rows = Array.isArray(data.listings) ? data.listings : [];
     if (typeof data.num_found === "number") total = data.num_found;
-    if (rows.length === 0) break;
+    // `start` is still this page's offset: repeated rows never count toward
+    // the total, so stopping here with start < total means cars were missed.
+    const stoppedShort = (why: string) =>
+      new ScraperIncompleteError(
+        `[MarketCheck] ${why} on page ${page} at offset ${start} of ${total}; kept ${results.length} listings`,
+      );
+    if (rows.length === 0) {
+      if (Number.isFinite(total) && start < total) throw stoppedShort("Empty page");
+      break;
+    }
 
     const batch: RawListing[] = [];
     for (const item of rows) {
@@ -163,7 +173,11 @@ export async function scrapeMarketCheck(
     if (batch.length > 0) onPartialResults?.(batch);
     log(`[MarketCheck] Fetched page ${page} (${results.length}/${total} listings)`);
 
-    if (batch.length === 0) break; // the API repeated itself; stop rather than loop
+    if (batch.length === 0) {
+      // The API repeated itself; stop rather than loop.
+      if (Number.isFinite(total) && start < total) throw stoppedShort("No new VINs");
+      break;
+    }
     start += rows.length;
     if (start < total) await d.sleep(1000);
   }

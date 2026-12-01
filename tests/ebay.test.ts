@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { getDb, closeDb, getScraperLogs } from "../src/db.ts";
+import { ScraperIncompleteError } from "../src/scraper/types.ts";
 import { refresh, type ScraperDef } from "../scripts/refresh.ts";
 import { scrapeEbayMotors, type EbayDeps } from "../src/scraper/ebay-motors.ts";
 
@@ -87,6 +88,56 @@ describe("scrapeEbayMotors", () => {
     expect(streamed.length).toBe(200);
   });
 
+  test("each search page's cars are streamed before the next search request", async () => {
+    const order: string[] = [];
+    const api = fakeApi(400, 200);
+    const fetch: EbayDeps["fetch"] = async (url, init) => {
+      if (url.includes("/item_summary/search")) order.push("search");
+      return api.deps.fetch(url, init);
+    };
+    await scrapeEbayMotors(undefined, (b) => order.push(`stream:${b.length}`), { ...api.deps, fetch });
+    const secondSearch = order.indexOf("search", 1);
+    expect(order.slice(0, secondSearch).filter((x) => x.startsWith("stream")).length).toBe(20); // 200 cars in batches of 10
+  });
+
+  test.each([
+    ["a network error", () => { throw new Error("ECONNRESET"); }, /Search request failed on page 2: ECONNRESET/],
+    ["bad JSON", () => new Response("<html>oops</html>", { status: 200 }), /Search request failed on page 2/],
+    ["a null body", () => json(null), /page 2 returned a non-object body/],
+    ["an array body", () => json([]), /page 2 returned a non-object body/],
+  ])("%s on search page 2 keeps page 1's cars, then throws", async (_name, page2, re) => {
+    const api = fakeApi(400, 200, { onSearch: (p) => (p === 2 ? (page2 as () => Response)() : null) });
+    const streamed: string[] = [];
+    const err = await scrapeEbayMotors(undefined, (b) => streamed.push(...b.map((x) => x.vin)), api.deps).catch((e) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(ScraperIncompleteError);
+    expect(String(err)).toMatch(re as RegExp);
+    expect(streamed.length).toBe(200);
+  });
+
+  test("the 10-page cap with more items left throws ScraperIncompleteError after streaming", async () => {
+    const api = fakeApi(55, 5);
+    const streamed: string[] = [];
+    const err = await scrapeEbayMotors(undefined, (b) => streamed.push(...b.map((x) => x.vin)), api.deps).catch((e) => e);
+    expect(err).toBeInstanceOf(ScraperIncompleteError);
+    expect(String(err)).toContain("50 of 55 search items");
+    expect(streamed.length).toBe(50);
+    expect(api.calls.search).toBe(10);
+  });
+
+  test("reaching the last item exactly on page 10 is complete", async () => {
+    const api = fakeApi(50, 5);
+    const r = await scrapeEbayMotors(undefined, undefined, api.deps);
+    expect(r.length).toBe(50);
+  });
+
+  test("detail failures plus the cap report an error, not incomplete", async () => {
+    const api = fakeApi(55, 5, { onDetail: (i) => (i === 3 ? new Response("err", { status: 500 }) : null) });
+    const err = await scrapeEbayMotors(undefined, undefined, api.deps).catch((e) => e);
+    expect(err).not.toBeInstanceOf(ScraperIncompleteError);
+    expect(String(err)).toContain("1 of 50 detail requests failed");
+  });
+
   test("a search error on page 1 throws", async () => {
     const api = fakeApi(10, 200, { onSearch: () => new Response("quota", { status: 429 }) });
     await expect(scrapeEbayMotors(undefined, undefined, api.deps)).rejects.toThrow(/Search API error 429 on page 1/);
@@ -120,6 +171,35 @@ describe("eBay through refresh()", () => {
     expect(log.status).toBe("error");
     expect(log.rawCount).toBe(200);
     expect(log.errorMessage).toContain("503");
+  });
+
+  test("page 2 network error through refresh(): page-1 cars are saved and the log says error", async () => {
+    const api = fakeApi(400, 200, { onSearch: (p) => { if (p === 2) throw new Error("ECONNRESET"); return null; } });
+    await refresh(undefined, undefined, undefined, { scrapers: [def(api.deps)] });
+    expect(count()).toBe(200);
+    expect(status().status).toBe("error");
+  });
+
+  test("page-2 search hangs past the refresh timeout: page-1 cars are saved and the log says timeout", async () => {
+    const api = fakeApi(400, 200);
+    let searches = 0;
+    const fetch: EbayDeps["fetch"] = async (url, init) => {
+      if (url.includes("/item_summary/search") && ++searches === 2) {
+        return new Promise<Response>((_res, rej) => init?.signal?.addEventListener("abort", () => rej(new Error("aborted"))));
+      }
+      return api.deps.fetch(url, init);
+    };
+    const shortDef: ScraperDef = { ...def({ ...api.deps, fetch }), timeout: 1500 };
+    await refresh(undefined, undefined, undefined, { scrapers: [shortDef] });
+    expect(count()).toBe(200);
+    expect(status().status).toBe("timeout");
+  });
+
+  test("the page cap through refresh(): streamed cars are saved and the log says incomplete", async () => {
+    const api = fakeApi(55, 5);
+    await refresh(undefined, undefined, undefined, { scrapers: [def(api.deps)] });
+    expect(count()).toBe(50);
+    expect(status().status).toBe("incomplete");
   });
 
   test("healthy control: a full run logs success", async () => {

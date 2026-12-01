@@ -1,4 +1,4 @@
-import type { RawListing } from "./types.ts";
+import { ScraperIncompleteError, type RawListing } from "./types.ts";
 import { MODEL_YEAR_LIST } from "./model-years.ts";
 
 const TOKEN_URL = "https://api.ebay.com/identity/v1/oauth2/token";
@@ -109,8 +109,11 @@ function getAspect(aspects: EbayAspect[], ...names: string[]): string {
  * Search eBay Motors, then fetch each item's details for the VIN.
  *
  * - Missing credentials or an OAuth failure throws.
- * - A search-page error stops the search; the items already found still get
- *   their details fetched and streamed, then the run throws.
+ * - Each search page's items get their details and are streamed before the
+ *   next search request. A search-page error (HTTP, network, bad JSON) stops
+ *   the search, then the run throws; earlier pages' cars are already saved.
+ * - Reaching the page cap with more items left throws ScraperIncompleteError
+ *   (after any search or detail error, which take precedence).
  * - Each detail batch is streamed through onPartialResults. Failed detail
  *   requests are counted, and the run throws after the last batch if any
  *   failed, so the log says error instead of a quiet success.
@@ -139,12 +142,89 @@ export async function scrapeEbayMotors(
     Accept: "application/json",
   };
 
-  // Search for used Tesla Model X (MODEL_YEARS) in category 6001 (Cars & Trucks)
-  const searchItems: EbaySearchItem[] = [];
+  // Search for used Tesla Model X (MODEL_YEARS) in category 6001 (Cars & Trucks).
+  // Each search page's items get their details (and are streamed) before the
+  // next search request, so a later request that fails or stalls past the
+  // refresh timeout never holds back cars from earlier pages.
+  const results: RawListing[] = [];
+  let searchCount = 0;
+  let detailFailures = 0;
+  let searchError: string | null = null;
+  let hitCap = false;
+  let reportedTotal = 0;
   let offset = 0;
   const limit = 200;
   const maxPages = 10;
-  let searchError: string | null = null;
+  const batchSize = 10;
+
+  const fetchDetails = async (items: EbaySearchItem[]) => {
+    for (let i = 0; i < items.length; i += batchSize) {
+      const batch = items.slice(i, i + batchSize);
+
+      const details = await Promise.all(
+        batch.map(async (item) => {
+          try {
+            const res = await d.fetch(`${ITEM_URL}/${item.itemId}`, {
+              headers,
+              signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+            });
+            if (!res.ok) return { item, aspects: [] as EbayAspect[], failed: true };
+            const detail = (await res.json()) as EbayItemDetail;
+            return { item, aspects: detail?.localizedAspects ?? [], failed: false };
+          } catch {
+            return { item, aspects: [] as EbayAspect[], failed: true };
+          }
+        })
+      );
+
+      const pageResults: RawListing[] = [];
+      for (const { item, aspects, failed } of details) {
+        if (failed) {
+          detailFailures++;
+          continue;
+        }
+        const vin = getAspect(aspects, "VIN").toUpperCase();
+        if (!vin || vin.length !== 17) continue;
+
+        const mileageStr = getAspect(aspects, "Mileage");
+        const mileage = parseInt(mileageStr.replace(/[^0-9]/g, ""), 10) || 0;
+
+        const year =
+          parseInt(getAspect(aspects, "Year"), 10) ||
+          parseInt(item.title.match(/\b(20\d{2})\b/)?.[1] ?? "", 10) ||
+          0;
+
+        const loc = item.itemLocation;
+        const dealerLocation =
+          loc?.city && loc?.stateOrProvince
+            ? `${loc.city}, ${loc.stateOrProvince}`
+            : loc?.city || "";
+
+        pageResults.push({
+          vin,
+          source: "ebay",
+          url: item.itemWebUrl ?? "",
+          price: Math.round(parseFloat(item.price?.value ?? "0")) || 0,
+          mileage,
+          year,
+          trim: getAspect(aspects, "Trim"),
+          exteriorColor: getAspect(aspects, "Exterior Color"),
+          interiorColor: getAspect(aspects, "Interior Color"),
+          seatCount: null,
+          dealerName: item.seller?.username ?? "",
+          dealerLocation,
+          imageUrl: item.image?.imageUrl ?? null,
+          listedDate: item.itemCreationDate ?? null,
+        });
+      }
+      results.push(...pageResults);
+      if (pageResults.length > 0) onPartialResults?.(pageResults);
+
+      if (i + batchSize < items.length) {
+        await d.sleep(100);
+      }
+    }
+  };
 
   for (let pg = 0; pg < maxPages; pg++) {
     const params = new URLSearchParams({
@@ -157,118 +237,54 @@ export async function scrapeEbayMotors(
       offset: String(offset),
     });
 
-    const res = await d.fetch(`${SEARCH_URL}?${params}`, {
-      headers,
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-    });
-
-    if (!res.ok) {
-      const text = (await res.text().catch(() => "")).slice(0, 200);
-      searchError = `Search API error ${res.status} on page ${pg + 1}: ${text}`;
+    // A network error, bad JSON or a malformed body stops the search the same
+    // way an HTTP error does: earlier pages are kept, then the run throws.
+    let data: EbaySearchResponse;
+    try {
+      const res = await d.fetch(`${SEARCH_URL}?${params}`, {
+        headers,
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      });
+      if (!res.ok) {
+        const text = (await res.text().catch(() => "")).slice(0, 200);
+        throw new Error(`Search API error ${res.status} on page ${pg + 1}: ${text}`);
+      }
+      const body = (await res.json()) as unknown;
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        throw new Error(`Search page ${pg + 1} returned a non-object body`);
+      }
+      data = body as EbaySearchResponse;
+      if (data.itemSummaries !== undefined && !Array.isArray(data.itemSummaries)) {
+        throw new Error(`Search page ${pg + 1} returned itemSummaries that is not a list`);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      searchError = msg.startsWith("Search ") ? msg : `Search request failed on page ${pg + 1}: ${msg}`;
       log(`[eBay] ${searchError}`);
       break;
     }
 
-    const data = (await res.json()) as EbaySearchResponse;
+    const items = data.itemSummaries ?? [];
+    if (items.length === 0) break;
 
-    if (!data.itemSummaries || data.itemSummaries.length === 0) {
+    searchCount += items.length;
+    reportedTotal = data.total;
+    log(`[eBay] Search page ${pg + 1}: ${items.length} items (total: ${searchCount}/${data.total})`);
+    await fetchDetails(items);
+    log(`[eBay] Details: ${searchCount} fetched, ${results.length} with VINs`);
+
+    if (!data.next || searchCount >= data.total) break;
+    if (pg === maxPages - 1) {
+      hitCap = true;
       break;
     }
-
-    searchItems.push(...data.itemSummaries);
-    log(
-      `[eBay] Search page ${pg + 1}: ${data.itemSummaries.length} items (total: ${searchItems.length}/${data.total})`
-    );
-
-    if (!data.next || searchItems.length >= data.total) break;
     offset += limit;
     await d.sleep(200);
   }
 
-  if (searchItems.length === 0) {
-    if (searchError) throw new Error(`[eBay] ${searchError}`);
+  if (searchCount === 0 && !searchError) {
     log("[eBay] 0 search results");
     return [];
-  }
-
-  // Fetch item details for VIN, colors, mileage (batch with concurrency limit)
-  log(`[eBay] Fetching details for ${searchItems.length} items...`);
-  const results: RawListing[] = [];
-  const batchSize = 10;
-  let detailFailures = 0;
-
-  for (let i = 0; i < searchItems.length; i += batchSize) {
-    const batch = searchItems.slice(i, i + batchSize);
-
-    const details = await Promise.all(
-      batch.map(async (item) => {
-        try {
-          const res = await d.fetch(`${ITEM_URL}/${item.itemId}`, {
-            headers,
-            signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
-          });
-          if (!res.ok) return { item, aspects: [] as EbayAspect[], failed: true };
-          const detail = (await res.json()) as EbayItemDetail;
-          return { item, aspects: detail.localizedAspects ?? [], failed: false };
-        } catch {
-          return { item, aspects: [] as EbayAspect[], failed: true };
-        }
-      })
-    );
-
-    const pageResults: RawListing[] = [];
-    for (const { item, aspects, failed } of details) {
-      if (failed) {
-        detailFailures++;
-        continue;
-      }
-      const vin = getAspect(aspects, "VIN").toUpperCase();
-      if (!vin || vin.length !== 17) continue;
-
-      const mileageStr = getAspect(aspects, "Mileage");
-      const mileage = parseInt(mileageStr.replace(/[^0-9]/g, ""), 10) || 0;
-
-      const year =
-        parseInt(getAspect(aspects, "Year"), 10) ||
-        parseInt(item.title.match(/\b(20\d{2})\b/)?.[1] ?? "", 10) ||
-        0;
-
-      const loc = item.itemLocation;
-      const dealerLocation =
-        loc?.city && loc?.stateOrProvince
-          ? `${loc.city}, ${loc.stateOrProvince}`
-          : loc?.city || "";
-
-      pageResults.push({
-        vin,
-        source: "ebay",
-        url: item.itemWebUrl ?? "",
-        price: Math.round(parseFloat(item.price?.value ?? "0")) || 0,
-        mileage,
-        year,
-        trim: getAspect(aspects, "Trim"),
-        exteriorColor: getAspect(aspects, "Exterior Color"),
-        interiorColor: getAspect(aspects, "Interior Color"),
-        seatCount: null,
-        dealerName: item.seller?.username ?? "",
-        dealerLocation,
-        imageUrl: item.image?.imageUrl ?? null,
-        listedDate: item.itemCreationDate ?? null,
-      });
-    }
-    results.push(...pageResults);
-    if (pageResults.length > 0) onPartialResults?.(pageResults);
-
-    const progress = Math.min(i + batchSize, searchItems.length);
-    if (progress % 50 === 0 || progress === searchItems.length) {
-      log(
-        `[eBay] Details: ${progress}/${searchItems.length} fetched, ${results.length} with VINs`
-      );
-    }
-
-    if (i + batchSize < searchItems.length) {
-      await d.sleep(100);
-    }
   }
 
   if (searchError) {
@@ -276,7 +292,12 @@ export async function scrapeEbayMotors(
   }
   if (detailFailures > 0) {
     throw new Error(
-      `[eBay] ${detailFailures} of ${searchItems.length} detail requests failed (kept ${results.length} listings)`,
+      `[eBay] ${detailFailures} of ${searchCount} detail requests failed (kept ${results.length} listings)`,
+    );
+  }
+  if (hitCap) {
+    throw new ScraperIncompleteError(
+      `[eBay] Stopped at the ${maxPages}-page cap with ${searchCount} of ${reportedTotal} search items (kept ${results.length} listings)`,
     );
   }
 
