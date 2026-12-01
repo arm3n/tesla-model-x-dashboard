@@ -1606,7 +1606,20 @@
       document.getElementById('editYear').value = d.year || '';
       document.getElementById('editExtColor').value = d.exteriorColor || '';
       document.getElementById('editIntColor').value = d.interiorColor || '';
-      document.getElementById('editTitle').value = d.titleStatus || '';
+      // Keep a title the dropdown doesn't list (e.g. "used", "Salvage Title"):
+      // without a matching option the select would read back as "" and an
+      // unrelated save would clear the title.
+      const titleSel = document.getElementById('editTitle');
+      titleSel.querySelectorAll('option[data-dynamic]').forEach((o) => o.remove());
+      const title = d.titleStatus || '';
+      if (title && !Array.from(titleSel.options).some((o) => o.value === title)) {
+        const opt = document.createElement('option');
+        opt.value = title;
+        opt.textContent = title;
+        opt.dataset.dynamic = '1';
+        titleSel.appendChild(opt);
+      }
+      titleSel.value = title;
       document.getElementById('editAccidents').value = d.accidentHistory || 'unknown';
       document.getElementById('editDealer').value = d.dealerName || '';
       document.getElementById('editLocation').value = d.dealerLocation || '';
