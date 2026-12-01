@@ -32,6 +32,20 @@ def parse_years(argv, default=(2023, 2027)):
 
 YEAR_MIN, YEAR_MAX = parse_years(sys.argv)
 
+# First failure wins: the exit code and its reason are set together, and the
+# entry point prints the reason as the last [Edmunds] stderr line, after the
+# "Done" summary, so the TS wrapper reports the real cause.
+FAIL = {"code": 0, "reason": ""}
+
+
+def fail(code, reason):
+    """Record a failure (first one wins) and return the run's exit code."""
+    print(f"[Edmunds] {reason}", file=sys.stderr)
+    if FAIL["code"] == 0:
+        FAIL["code"] = code
+        FAIL["reason"] = reason
+    return FAIL["code"]
+
 # JS to extract inventory data from Edmunds' Redux store
 EXTRACT_STATE_JS = """
 (() => {
@@ -239,8 +253,9 @@ async def _run(browser):
     all_items = []
     seen_vins = set()
     total_pages = 1
+    total_count = 0
     consecutive_empty = 0
-    exit_code = 0
+    saw_zero_new = False
 
     # --- Page 1: direct URL navigation ---
     print("[Edmunds] Loading page 1...", file=sys.stderr)
@@ -253,19 +268,21 @@ async def _run(browser):
         page = await browser.get(base_url)
         await asyncio.sleep(random.uniform(8, 12))
         if await is_blocked(page):
-            print("[Edmunds] Still blocked on page 1, aborting", file=sys.stderr)
+            code = fail(2, "Still blocked on page 1")
             print("__EDMUNDS_RESULTS_START__")
             print("[]")
             print("__EDMUNDS_RESULTS_END__")
-            return 2
+            return code
 
     await human_scroll(page)
     result = await extract_page_data(page, 1, all_items, seen_vins)
     if not result:
-        exit_code = 5
+        fail(5, "No page state on page 1")
     else:
         total_pages = result["total_pages"]
         total_count = result["total_count"]
+        if result["new"] == 0:
+            saw_zero_new = True
         print(
             f"[Edmunds] Total: {total_count} listings across {total_pages} pages",
             file=sys.stderr,
@@ -285,8 +302,7 @@ async def _run(browser):
         # Find and note the Next link
         next_href = await page.evaluate(CLICK_NEXT_JS)
         if next_href == "none":
-            print(f"[Edmunds] No Next link on page {page_num - 1}, stopping", file=sys.stderr)
-            exit_code = 4
+            fail(4, f"No Next link on page {page_num - 1} of {total_pages}")
             break
 
         print(
@@ -323,32 +339,41 @@ async def _run(browser):
                 page = await browser.get(url)
                 await asyncio.sleep(random.uniform(6, 10))
                 if await is_blocked(page):
-                    print(f"[Edmunds] Still blocked after retry, stopping", file=sys.stderr)
-                    exit_code = 2
+                    fail(2, f"Still blocked on page {page_num} after retry")
                     break
             else:
-                print(f"[Edmunds] Blocked on page {page_num}, no retries left", file=sys.stderr)
-                exit_code = 2
+                fail(2, f"Blocked on page {page_num}, no retries left")
                 break
 
         await human_scroll(page)
 
         result = await extract_page_data(page, page_num, all_items, seen_vins)
         if not result:
+            # Every page without state is a lost page, not only two in a row.
+            fail(5, f"No page state on page {page_num}")
             consecutive_empty += 1
             if consecutive_empty >= 2:
                 print("[Edmunds] No page state for 2 pages, stopping", file=sys.stderr)
-                exit_code = 5
                 break
             continue
 
         if result["new"] == 0:
+            saw_zero_new = True
             consecutive_empty += 1
             if consecutive_empty >= 2:
                 print("[Edmunds] No new items for 2 pages, stopping", file=sys.stderr)
+                if len(all_items) < total_count:
+                    fail(4, f"No new items for 2 pages at page {page_num}: short: {len(all_items)} of {total_count}")
                 break
         else:
             consecutive_empty = 0
+
+    # A page that repeated earlier results (zero new items) and a total that
+    # was not reached means pages were lost. Healthy runs can fall a little
+    # short (VIN-less or repeated promoted rows) while every page brings new
+    # items, so the check only applies after a zero-new page.
+    if saw_zero_new and len(all_items) < total_count:
+        fail(4, f"short: {len(all_items)} of {total_count}")
 
     # Log samples
     for item in all_items[:3]:
@@ -366,10 +391,19 @@ async def _run(browser):
     print("__EDMUNDS_RESULTS_START__")
     print(json.dumps(all_items))
     print("__EDMUNDS_RESULTS_END__")
-    return exit_code
+    return FAIL["code"]
 
 
 if __name__ == "__main__":
-    code = asyncio.run(main())
+    try:
+        code = asyncio.run(main()) or 0
+    except Exception as e:  # an uncaught error still ends with a reason
+        msg = " ".join(str(e).split()) or type(e).__name__
+        print(f"[Edmunds] Crashed: {msg}", file=sys.stderr)
+        FAIL["code"], FAIL["reason"] = 1, f"Crashed: {msg}"
+        code = 1
     sys.stdout.flush()
-    sys.exit(code or 0)
+    if code != 0:
+        print(f"[Edmunds] FAILED: {FAIL['reason'] or f'exit code {code}'}", file=sys.stderr)
+    sys.stderr.flush()
+    sys.exit(code)

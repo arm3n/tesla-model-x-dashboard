@@ -30,6 +30,20 @@ def parse_years(argv, default=(2023, 2027)):
 
 YEAR_MIN, YEAR_MAX = parse_years(sys.argv)
 
+# First failure wins: the exit code and its reason are set together, and the
+# entry point prints the reason as the last [Cars.com] stderr line, after the
+# "Done" summary, so the TS wrapper reports the real cause.
+FAIL = {"code": 0, "reason": ""}
+
+
+def fail(code, reason):
+    """Record a failure (first one wins) and return the run's exit code."""
+    print(f"[Cars.com] {reason}", file=sys.stderr)
+    if FAIL["code"] == 0:
+        FAIL["code"] = code
+        FAIL["reason"] = reason
+    return FAIL["code"]
+
 SEARCH_URL = (
     "https://www.cars.com/shopping/results/"
     "?stock_type=used&makes[]=tesla&models[]=tesla-model_x"
@@ -249,20 +263,19 @@ async def fetch_detail_vin(browser, url, index, total):
         await asyncio.sleep(random.uniform(2, 3.5))
 
         if await is_blocked(page):
-            print(f"[Cars.com] Detail {index}/{total} blocked", file=sys.stderr)
-            return None
+            return "blocked", f"Detail {index}/{total} blocked"
 
         result = await page.evaluate(EXTRACT_DETAIL_JS)
         if not result:
-            return None
+            return "error", f"Detail {index}/{total} returned no data"
 
         data = json.loads(result)
         if data.get("vin") and len(data["vin"]) == 17:
-            return data
-        return None
+            return "ok", data
+        return "no_vin", None
     except Exception as e:
-        print(f"[Cars.com] Detail {index}/{total} error: {str(e)[:80]}", file=sys.stderr)
-        return None
+        msg = " ".join(str(e).split())[:120] or type(e).__name__
+        return "error", f"Detail {index}/{total} error: {msg}"
 
 
 async def main():
@@ -280,7 +293,7 @@ async def main():
 async def _run(browser):
     all_items = []
     max_pages = 5
-    exit_code = 0
+    cap_reason = ""
 
     # --- Page 1 ---
     print(f"[Cars.com] Loading search page 1...", file=sys.stderr)
@@ -293,11 +306,11 @@ async def _run(browser):
         page = await browser.get(SEARCH_URL)
         await asyncio.sleep(random.uniform(6, 10))
         if await is_blocked(page):
-            print("[Cars.com] Still blocked after retry, aborting", file=sys.stderr)
+            code = fail(2, "Still blocked on search page 1 after retry")
             print("__CARSCOM_RESULTS_START__")
             print("[]")
             print("__CARSCOM_RESULTS_END__")
-            return 2
+            return code
 
     # Wait for results to load, then scroll aggressively to trigger lazy loading
     await human_scroll(page)
@@ -323,7 +336,7 @@ async def _run(browser):
 
     items = await extract_search_listings(page, 1)
     if items is None:
-        exit_code = 5
+        fail(5, "No search data on page 1")
         items = []
     all_items.extend(items)
     print(f"[Cars.com] Page 1: {len(items)} listings extracted", file=sys.stderr)
@@ -352,7 +365,6 @@ async def _run(browser):
     if total_reported > 0:
         print(f"[Cars.com] Page reports {total_reported} total results", file=sys.stderr)
 
-    stopped_early = False
     for page_num in range(2, max_pages + 1):
         if len(items) < 20:
             # Less than a full page, likely last page
@@ -372,8 +384,7 @@ async def _run(browser):
         await asyncio.sleep(random.uniform(4, 7))
 
         if await is_blocked(page):
-            print(f"[Cars.com] Blocked on page {page_num}, stopping", file=sys.stderr)
-            exit_code = 2
+            fail(2, f"Blocked on search page {page_num}")
             break
 
         await human_scroll(page)
@@ -386,7 +397,7 @@ async def _run(browser):
 
         items = await extract_search_listings(page, page_num)
         if items is None:
-            exit_code = 5
+            fail(5, f"No search data on page {page_num}")
             break
         if len(items) == 0:
             print(f"[Cars.com] Page {page_num}: 0 results, stopping", file=sys.stderr)
@@ -401,8 +412,8 @@ async def _run(browser):
     else:
         # The loop ran to max_pages without a stop condition: more pages may remain.
         if len(items) >= 20 and not (total_reported > 0 and len(all_items) >= total_reported):
-            print(f"[Cars.com] Stopped at the {max_pages}-page cap with full pages left", file=sys.stderr)
-            stopped_early = True
+            cap_reason = f"page cap: stopped at {max_pages} search pages with full pages left"
+            print(f"[Cars.com] {cap_reason}", file=sys.stderr)
 
     print(f"[Cars.com] Search phase complete: {len(all_items)} listings", file=sys.stderr)
 
@@ -410,7 +421,7 @@ async def _run(browser):
         print("__CARSCOM_RESULTS_START__")
         print("[]")
         print("__CARSCOM_RESULTS_END__")
-        return exit_code
+        return FAIL["code"]
 
     # --- Detail phase: fetch VINs ---
     # Deduplicate by URL
@@ -423,8 +434,10 @@ async def _run(browser):
 
     detail_limit = min(len(unique_items), 60)
     if len(unique_items) > detail_limit:
-        print(f"[Cars.com] Detail cap: {detail_limit} of {len(unique_items)} listings", file=sys.stderr)
-        stopped_early = True
+        reason = f"detail cap: {detail_limit} of {len(unique_items)} listings"
+        print(f"[Cars.com] {reason}", file=sys.stderr)
+        if not cap_reason:  # the first cap reason is kept
+            cap_reason = reason
     print(f"[Cars.com] Fetching {detail_limit} detail pages for VINs...", file=sys.stderr)
 
     ok_count = 0
@@ -434,8 +447,8 @@ async def _run(browser):
     for i in range(detail_limit):
         item = unique_items[i]
 
-        detail = await fetch_detail_vin(browser, item["url"], i + 1, detail_limit)
-        if detail and detail.get("vin"):
+        status, detail = await fetch_detail_vin(browser, item["url"], i + 1, detail_limit)
+        if status == "ok":
             item["vin"] = detail["vin"]
             if detail.get("exteriorColor"):
                 item["exteriorColor"] = detail["exteriorColor"]
@@ -454,14 +467,16 @@ async def _run(browser):
             # Stream each completed detail item immediately for timeout resilience
             print("__CARSCOM_PAGE_RESULTS__" + json.dumps([item]) + "__END_PAGE__")
             sys.stdout.flush()
+        elif status == "no_vin":
+            # A listing without a VIN on its page is not a failure.
+            consecutive_fail = 0
         else:
             fail_count += 1
             consecutive_fail += 1
+            fail(2 if status == "blocked" else 3, detail)
 
         if consecutive_fail >= 5:
             print(f"[Cars.com] 5 consecutive detail failures, stopping", file=sys.stderr)
-            if exit_code == 0:
-                exit_code = 3
             break
 
         if (i + 1) % 10 == 0:
@@ -487,12 +502,21 @@ async def _run(browser):
     print("__CARSCOM_RESULTS_START__")
     print(json.dumps(final))
     print("__CARSCOM_RESULTS_END__")
-    if exit_code == 0 and stopped_early:
-        exit_code = 6
-    return exit_code
+    if FAIL["code"] == 0 and cap_reason:
+        fail(6, cap_reason)
+    return FAIL["code"]
 
 
 if __name__ == "__main__":
-    code = asyncio.run(main())
+    try:
+        code = asyncio.run(main()) or 0
+    except Exception as e:  # an uncaught error still ends with a reason
+        msg = " ".join(str(e).split()) or type(e).__name__
+        print(f"[Cars.com] Crashed: {msg}", file=sys.stderr)
+        FAIL["code"], FAIL["reason"] = 1, f"Crashed: {msg}"
+        code = 1
     sys.stdout.flush()
-    sys.exit(code or 0)
+    if code != 0:
+        print(f"[Cars.com] FAILED: {FAIL['reason'] or f'exit code {code}'}", file=sys.stderr)
+    sys.stderr.flush()
+    sys.exit(code)

@@ -27,6 +27,20 @@ def parse_years(argv, default=(2023, 2027)):
 
 YEAR_MIN, YEAR_MAX = parse_years(sys.argv)
 
+# First failure wins: the exit code and its reason are set together, and the
+# entry point prints the reason as the last [Tesla] stderr line, after the
+# "Done" summary, so the TS wrapper reports the real cause.
+FAIL = {"code": 0, "reason": ""}
+
+
+def fail(code, reason):
+    """Record a failure (first one wins) and return the run's exit code."""
+    print(f"[Tesla] {reason}", file=sys.stderr)
+    if FAIL["code"] == 0:
+        FAIL["code"] = code
+        FAIL["reason"] = reason
+    return FAIL["code"]
+
 
 API_PATH = "/inventory/api/v4/inventory-results"
 
@@ -116,16 +130,15 @@ async def _run(browser):
         print(f"[Tesla] Page title after retry: {title}", file=sys.stderr)
 
     if not title or "Access Denied" in title or "Pardon" in title:
-        print("[Tesla] Blocked by Akamai", file=sys.stderr)
+        code = fail(2, "Blocked by Akamai")
         print("__TESLA_RESULTS_START__\n[]\n__TESLA_RESULTS_END__")
-        return 2
+        return code
 
     # Fetch inventory via API with pagination
     all_listings = []
     offset = 0
     total = None
     batch_size = 50
-    exit_code = 0
 
     print(f"[Tesla] Fetching inventory via API ({YEAR_MIN}-{YEAR_MAX} only)...", file=sys.stderr)
 
@@ -134,8 +147,7 @@ async def _run(browser):
 
         if not data or "error" in data:
             err = data.get("error", "unknown") if data else "no response"
-            print(f"[Tesla] API error at offset {offset}: {err}", file=sys.stderr)
-            exit_code = 3
+            fail(3, f"API error at offset {offset}: {err}")
             break
 
         if total is None:
@@ -146,8 +158,7 @@ async def _run(browser):
         results = data.get("results", [])
         if not results:
             if offset < total:
-                print(f"[Tesla] Empty page at offset {offset} before total {total}", file=sys.stderr)
-                exit_code = 4
+                fail(4, f"Empty page at offset {offset} before total {total}")
             break
 
         all_listings.extend(results)
@@ -171,7 +182,7 @@ async def _run(browser):
     if not all_listings:
         print("[Tesla] 0 listings from API", file=sys.stderr)
         print("__TESLA_RESULTS_START__\n[]\n__TESLA_RESULTS_END__")
-        return exit_code
+        return FAIL["code"]
 
     # Log samples
     for item in all_listings[:3]:
@@ -192,10 +203,19 @@ async def _run(browser):
     print("__TESLA_RESULTS_START__")
     print(json.dumps(all_listings))
     print("__TESLA_RESULTS_END__")
-    return exit_code
+    return FAIL["code"]
 
 
 if __name__ == "__main__":
-    code = asyncio.run(main())
+    try:
+        code = asyncio.run(main()) or 0
+    except Exception as e:  # an uncaught error still ends with a reason
+        msg = " ".join(str(e).split()) or type(e).__name__
+        print(f"[Tesla] Crashed: {msg}", file=sys.stderr)
+        FAIL["code"], FAIL["reason"] = 1, f"Crashed: {msg}"
+        code = 1
     sys.stdout.flush()
-    sys.exit(code or 0)
+    if code != 0:
+        print(f"[Tesla] FAILED: {FAIL['reason'] or f'exit code {code}'}", file=sys.stderr)
+    sys.stderr.flush()
+    sys.exit(code)
