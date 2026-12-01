@@ -84,9 +84,11 @@ export interface EdmundsDeps {
 }
 
 /**
- * Exit codes from edmunds-fetch.py: 0 complete, 2 blocked, 4 pagination
- * stopped before the last page, 5 page state missing. Any non-zero exit
- * throws here after the streamed pages were already handed on.
+ * Exit codes from edmunds-fetch.py: 0 complete, 1 crashed, 2 blocked, 4 pages
+ * lost (no Next link, a no-new-items stall or a short count), 5 a page had no
+ * state. The fetcher's last "[Edmunds]" stderr line ("FAILED: <reason>") goes
+ * into the error. Any non-zero exit throws here after the streamed pages were
+ * already handed on.
  */
 export async function scrapeEdmunds(
   onProgress?: (msg: string) => void,

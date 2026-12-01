@@ -114,9 +114,10 @@ export interface TeslaDeps {
 }
 
 /**
- * Exit codes from tesla-fetch.py: 0 complete, 2 blocked by Akamai, 3 API
- * error, 4 pagination stopped before the reported total. Any non-zero exit
- * throws here after the streamed pages were already handed on.
+ * Exit codes from tesla-fetch.py: 0 complete, 1 crashed, 2 blocked by Akamai,
+ * 3 API error, 4 pagination stopped before the reported total. The fetcher's
+ * last "[Tesla]" stderr line ("FAILED: <reason>") goes into the error. Any
+ * non-zero exit throws here after the streamed pages were already handed on.
  */
 export async function scrapeTesla(
   _onProgress?: (msg: string) => void,

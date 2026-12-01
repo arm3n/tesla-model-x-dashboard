@@ -48,10 +48,12 @@ export interface CarsComDeps {
 const EXIT_INCOMPLETE = 6;
 
 /**
- * Exit codes from cars-com-fetch.py: 0 complete, 2 blocked, 3 detail fetch
- * interrupted, 5 search data missing, 6 stopped at a cap with more left
- * (thrown as ScraperIncompleteError). Any non-zero exit throws here after the
- * streamed results were already handed on.
+ * Exit codes from cars-com-fetch.py: 0 complete, 1 crashed, 2 blocked (search
+ * or detail page), 3 a detail page failed, 5 search data missing, 6 stopped at
+ * a cap with more left and nothing else failed (thrown as
+ * ScraperIncompleteError). The fetcher's last "[Cars.com]" stderr line
+ * ("FAILED: <reason>") goes into the error. Any non-zero exit throws here
+ * after the streamed results were already handed on.
  */
 export async function scrapeCarsCom(
   onProgress?: (msg: string) => void,
