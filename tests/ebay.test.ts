@@ -34,6 +34,8 @@ function fakeApi(total: number, pageSize: number, opts: {
   onSearch?: (page: number) => Response | null;
   onDetail?: (i: number) => Response | null;
   onToken?: () => Response | null;
+  vinOf?: (i: number) => string;
+  yearOf?: (i: number) => string;
 } = {}) {
   const calls = { token: 0, search: 0, detail: 0 };
   const fetch: EbayDeps["fetch"] = async (url) => {
@@ -56,7 +58,9 @@ function fakeApi(total: number, pageSize: number, opts: {
     const i = Number(url.split("item-")[1]);
     const override = opts.onDetail?.(i);
     if (override) return override;
-    return json({ localizedAspects: [{ name: "VIN", value: vinAt(i) }, { name: "Year", value: "2023" }, { name: "Mileage", value: "1,000" }] });
+    const vin = opts.vinOf?.(i) ?? vinAt(i);
+    const year = opts.yearOf?.(i) ?? "2023";
+    return json({ localizedAspects: [{ name: "VIN", value: vin }, { name: "Year", value: year }, { name: "Mileage", value: "1,000" }] });
   };
   // A fresh client id per fake keeps the module's token cache from leaking between tests.
   const deps: EbayDeps = { fetch, sleep: async () => {}, clientId: `test-${++clientCounter}`, clientSecret: "s" };
@@ -136,8 +140,10 @@ describe("scrapeEbayMotors", () => {
 
   test("control: a detail object without aspects is a VIN-less car, not a failure", async () => {
     const api = fakeApi(2, 200, { onDetail: (i) => (i === 1 ? json({}) : null) });
-    const r = await scrapeEbayMotors(undefined, undefined, api.deps);
+    const logs: string[] = [];
+    const r = await scrapeEbayMotors((m) => logs.push(m), undefined, api.deps);
     expect(r.map((x) => x.vin)).toEqual([vinAt(0)]);
+    expect(logs.some((m) => m.includes("Skipped"))).toBe(false); // a VIN-less car is not an old car
   });
 
   test("the 10-page cap with more items left throws ScraperIncompleteError after streaming", async () => {
@@ -177,6 +183,62 @@ describe("scrapeEbayMotors", () => {
     const api = fakeApi(10, 200);
     await expect(scrapeEbayMotors(undefined, undefined, { ...api.deps, clientSecret: undefined })).rejects.toThrow(/EBAY_CLIENT_ID/);
     expect(api.calls.token).toBe(0);
+  });
+});
+
+// 4f: eBay keeps only cars whose VIN year is MODEL_YEARS.min (2023) or later.
+// VIN position 10 is the year code; position 8 stays "6" (Plaid) so refresh()'s
+// Plaid-only step can never be what removes a car.
+const vinYr = (code: string, i: number) => `7SAXCBE60${code}F${String(i).padStart(6, "0")}`;
+
+describe("4f: VIN year filter", () => {
+  const skipLines = (logs: string[]) => logs.filter((m) => m.includes("Skipped"));
+
+  test("old and undecodable VIN years are skipped; 2023, 2027, 2028 and lower-case VINs are kept; the skip count runs across pages", async () => {
+    // page 1: H (2017), P (2023), V (2027); page 2: N (2022), W (2028), lower-case p (2023)
+    const vins = [vinYr("H", 0), vinYr("P", 1), vinYr("V", 2), vinYr("N", 3), vinYr("W", 4), vinYr("P", 5).toLowerCase()];
+    const api = fakeApi(6, 3, { vinOf: (i) => vins[i]! });
+    const logs: string[] = [];
+    const streamed: string[] = [];
+    const r = await scrapeEbayMotors((m) => logs.push(m), (b) => streamed.push(...b.map((x) => x.vin)), api.deps);
+    const kept = [vinYr("P", 1), vinYr("V", 2), vinYr("W", 4), vinYr("P", 5)];
+    expect(r.map((x) => x.vin)).toEqual(kept);
+    expect(streamed).toEqual(kept);
+    expect(skipLines(logs)).toEqual([
+      "[eBay] Skipped 1 listings with a VIN year before 2023",
+      "[eBay] Skipped 2 listings with a VIN year before 2023",
+    ]);
+  });
+
+  test("the VIN decides, not the seller's Year aspect", async () => {
+    // item 0: Year aspect 2024, VIN K (2019) -> skipped; item 1: Year aspect 2019, VIN R (2024) -> kept
+    const api = fakeApi(2, 200, {
+      vinOf: (i) => (i === 0 ? vinYr("K", 0) : vinYr("R", 1)),
+      yearOf: (i) => (i === 0 ? "2024" : "2019"),
+    });
+    const r = await scrapeEbayMotors(undefined, undefined, api.deps);
+    expect(r.map((x) => x.vin)).toEqual([vinYr("R", 1)]);
+  });
+
+  test("old cars plus one failed detail: the error counts only the failure", async () => {
+    const vins = [vinYr("H", 0), vinYr("N", 1), "", vinYr("P", 3)];
+    const api = fakeApi(4, 200, {
+      vinOf: (i) => vins[i]!,
+      onDetail: (i) => (i === 2 ? new Response("err", { status: 500 }) : null),
+    });
+    const streamed: string[] = [];
+    const err = await scrapeEbayMotors(undefined, (b) => streamed.push(...b.map((x) => x.vin)), api.deps).catch((e) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(String(err)).toContain("1 of 4 detail requests failed");
+    expect(streamed).toEqual([vinYr("P", 3)]);
+  });
+
+  test("healthy control: all 2023 VINs are kept and no skip line is written", async () => {
+    const api = fakeApi(12, 5);
+    const logs: string[] = [];
+    const r = await scrapeEbayMotors((m) => logs.push(m), undefined, api.deps);
+    expect(r.length).toBe(12);
+    expect(skipLines(logs)).toEqual([]);
   });
 });
 
@@ -281,6 +343,15 @@ describe("eBay through refresh()", () => {
     await refresh(undefined, undefined, undefined, { scrapers: [def(api.deps)] });
     expect(count()).toBe(50);
     expect(status().status).toBe("incomplete");
+  });
+
+  test("4f: every car old: no throw, nothing saved, the log says empty", async () => {
+    const vins = [vinYr("H", 0), vinYr("N", 1), vinYr("K", 2)];
+    const api = fakeApi(3, 200, { vinOf: (i) => vins[i]! });
+    expect(await scrapeEbayMotors(undefined, undefined, api.deps)).toEqual([]);
+    await refresh(undefined, undefined, undefined, { scrapers: [def(fakeApi(3, 200, { vinOf: (i) => vins[i]! }).deps)] });
+    expect(count()).toBe(0);
+    expect(status().status).toBe("empty");
   });
 
   test("healthy control: a full run logs success", async () => {

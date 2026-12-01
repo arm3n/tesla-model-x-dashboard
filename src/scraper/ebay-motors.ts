@@ -1,5 +1,6 @@
 import { ScraperIncompleteError, type RawListing } from "./types.ts";
-import { MODEL_YEAR_LIST } from "./model-years.ts";
+import { MODEL_YEARS, MODEL_YEAR_LIST } from "./model-years.ts";
+import { getYearFromVin } from "../vin/hw4-check.ts";
 
 const TOKEN_URL = "https://api.ebay.com/identity/v1/oauth2/token";
 const SEARCH_URL =
@@ -117,6 +118,10 @@ function getAspect(aspects: EbayAspect[], ...names: string[]): string {
  * - Each detail batch is streamed through onPartialResults. Failed detail
  *   requests are counted, and the run throws after the last batch if any
  *   failed, so the log says error instead of a quiet success.
+ * - A car whose VIN year is before MODEL_YEARS.min, or not decodable (a Tesla
+ *   VIN from 2021 or earlier), is skipped: eBay's Year filter uses the
+ *   seller-entered year, which is often wrong. A skipped car is neither a
+ *   result nor a failure; a run where every car is skipped returns [].
  */
 export async function scrapeEbayMotors(
   onProgress?: (msg: string) => void,
@@ -149,6 +154,7 @@ export async function scrapeEbayMotors(
   const results: RawListing[] = [];
   let searchCount = 0;
   let detailFailures = 0;
+  let oldSkipped = 0; // whole run, not per page
   let searchError: string | null = null;
   let hitCap = false;
   let reportedTotal = 0;
@@ -202,6 +208,12 @@ export async function scrapeEbayMotors(
         }
         const vin = getAspect(aspects, "VIN").toUpperCase();
         if (!vin || vin.length !== 17) continue;
+        // The VIN decides the year, not the seller's Year aspect or the title.
+        const vinYear = getYearFromVin(vin);
+        if (vinYear === null || vinYear < MODEL_YEARS.min) {
+          oldSkipped++;
+          continue;
+        }
 
         const mileageStr = getAspect(aspects, "Mileage");
         const mileage = parseInt(mileageStr.replace(/[^0-9]/g, ""), 10) || 0;
@@ -288,7 +300,10 @@ export async function scrapeEbayMotors(
     reportedTotal = data.total;
     log(`[eBay] Search page ${pg + 1}: ${items.length} items (total: ${searchCount}/${data.total})`);
     await fetchDetails(items);
-    log(`[eBay] Details: ${searchCount} fetched, ${results.length} with VINs`);
+    log(`[eBay] Details: ${searchCount} fetched, ${results.length} kept`);
+    if (oldSkipped > 0) {
+      log(`[eBay] Skipped ${oldSkipped} listings with a VIN year before ${MODEL_YEARS.min}`);
+    }
 
     if (!data.next || searchCount >= data.total) break;
     if (pg === maxPages - 1) {
@@ -318,6 +333,6 @@ export async function scrapeEbayMotors(
     );
   }
 
-  log(`[eBay] Done — ${results.length} listings with VINs`);
+  log(`[eBay] Done — ${results.length} listings kept`);
   return results;
 }
