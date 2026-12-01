@@ -1,4 +1,5 @@
 import { ScraperIncompleteError, type RawListing } from "./types.ts";
+import { MODEL_YEAR_RANGE } from "./model-years.ts";
 
 const API_BASE = "https://api.auto.dev/listings";
 const PAGE_LIMIT = 100;
@@ -136,7 +137,7 @@ export async function scrapeAutoDev(
     const params = new URLSearchParams({
       "vehicle.make": "Tesla",
       "vehicle.model": "Model X",
-      "vehicle.year": "2023-2026",
+      "vehicle.year": MODEL_YEAR_RANGE,
       sort: "price.asc",
       limit: String(PAGE_LIMIT),
       page: String(page),

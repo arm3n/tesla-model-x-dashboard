@@ -1,4 +1,5 @@
 import { ScraperIncompleteError, type RawListing } from "./types.ts";
+import { MODEL_YEAR_RANGE } from "./model-years.ts";
 
 const API_BASE = "https://mc-api.marketcheck.com/v2";
 const PAGE_SIZE = 100;
@@ -131,7 +132,7 @@ export async function scrapeMarketCheck(
       make: "Tesla",
       model: "Model X",
       car_type: "used",
-      year_range: "2023-2026",
+      year_range: MODEL_YEAR_RANGE,
       miles_range: "0-50000",
       rows: String(PAGE_SIZE),
       start: String(start),

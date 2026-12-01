@@ -1,4 +1,5 @@
 import type { RawListing } from "./types.ts";
+import { MODEL_YEAR_LIST } from "./model-years.ts";
 
 const TOKEN_URL = "https://api.ebay.com/identity/v1/oauth2/token";
 const SEARCH_URL =
@@ -118,7 +119,7 @@ export async function scrapeEbayMotors(): Promise<RawListing[]> {
     Accept: "application/json",
   };
 
-  // Search for used Tesla Model X 2023-2026 in category 6001 (Cars & Trucks)
+  // Search for used Tesla Model X (MODEL_YEARS) in category 6001 (Cars & Trucks)
   const searchItems: EbaySearchItem[] = [];
   let offset = 0;
   const limit = 200;
@@ -129,7 +130,7 @@ export async function scrapeEbayMotors(): Promise<RawListing[]> {
       q: "Tesla Model X",
       category_ids: "6001",
       filter: "conditions:{USED},buyingOptions:{FIXED_PRICE|AUCTION}",
-      aspect_filter: "categoryId:6001,Year:{2023|2024|2025|2026}",
+      aspect_filter: `categoryId:6001,Year:{${MODEL_YEAR_LIST.join("|")}}`,
       sort: "price",
       limit: String(limit),
       offset: String(offset),

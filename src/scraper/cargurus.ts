@@ -1,4 +1,5 @@
 import type { RawListing } from "./types.ts";
+import { MODEL_YEARS } from "./model-years.ts";
 
 const SEARCH_URL =
   "https://www.cargurus.com/Cars/searchResults.action";
@@ -49,8 +50,8 @@ export async function scrapeCarGurus(): Promise<RawListing[]> {
       sortType: "PRICE",
       "entitySelectingHelper.selectedEntity": "d2132",
       distance: "50000",
-      startYear: "2023",
-      endYear: "2026",
+      startYear: String(MODEL_YEARS.min),
+      endYear: String(MODEL_YEARS.max),
       maxMileage: "50000",
       maxResults: String(maxResults),
       offset: String(offset),
