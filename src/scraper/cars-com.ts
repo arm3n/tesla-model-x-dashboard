@@ -2,6 +2,7 @@ import { ScraperIncompleteError, ScraperTimeoutError, type RawListing } from "./
 import { resolve, dirname } from "path";
 import { fileURLToPath } from "url";
 import { killProcessTree } from "./process-util.ts";
+import { MODEL_YEAR_RANGE } from "./model-years.ts";
 
 const __dir =
   typeof (import.meta as any).dir === "string"
@@ -62,7 +63,7 @@ export async function scrapeCarsCom(
   console.log(msg);
   onProgress?.(msg);
 
-  const proc = Bun.spawn(d.cmd, {
+  const proc = Bun.spawn([...d.cmd, "--years", MODEL_YEAR_RANGE], {
     cwd: PROJECT_ROOT,
     stdout: "pipe",
     stderr: "pipe",

@@ -18,13 +18,25 @@ import sys
 import random
 import re
 
+
+def parse_years(argv, default=(2023, 2027)):
+    """Model-year range from `--years MIN-MAX` (the TS wrapper passes it)."""
+    if "--years" in argv:
+        i = argv.index("--years")
+        lo, hi = argv[i + 1].split("-")
+        return int(lo), int(hi)
+    return default
+
+
+YEAR_MIN, YEAR_MAX = parse_years(sys.argv)
+
 SEARCH_URL = (
     "https://www.cars.com/shopping/results/"
     "?stock_type=used&makes[]=tesla&models[]=tesla-model_x"
     "&trims[]=tesla-model_x-plaid"
     "&list_price_max=85000&mileage_max=50000"
     "&maximum_distance=all&page_size=100"
-    "&year_min=2023&year_max=2026"
+    f"&year_min={YEAR_MIN}&year_max={YEAR_MAX}"
 )
 
 # JS to extract listing data from search result cards
@@ -55,7 +67,7 @@ EXTRACT_SEARCH_JS = r"""
 
         const priceMatch = text.match(/\$([0-9,]+)/);
         const mileageMatch = text.match(/([\d,]+)\s*mi/);
-        const yearMatch = text.match(/(202[3-6])\s+Tesla\s+Model\s+X/i);
+        const yearMatch = text.match(/(20\d\d)\s+Tesla\s+Model\s+X/i);
         const trimMatch = text.match(/Model\s+X\s+(.*?)(?:\n|$)/i);
 
         // Image

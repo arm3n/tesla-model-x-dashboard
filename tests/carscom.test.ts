@@ -8,6 +8,7 @@ import { getDb, closeDb, getScraperLogs } from "../src/db.ts";
 import { refresh, type ScraperDef } from "../scripts/refresh.ts";
 import { scrapeCarsCom, type CarsComDeps } from "../src/scraper/cars-com.ts";
 import { ScraperIncompleteError, ScraperTimeoutError } from "../src/scraper/types.ts";
+import { MODEL_YEAR_RANGE } from "../src/scraper/model-years.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "tmxd-carscom-"));
 let dbCounter = 0;
@@ -29,13 +30,14 @@ const item = (i: number) => ({ vin: vinAt(i), url: `https://www.cars.com/vehicle
 const page = (from: number, n: number) => JSON.stringify(Array.from({ length: n }, (_, k) => item(from + k)));
 
 /** A fake fetcher: prints `pages` page markers, then a stderr line, then exits with `code` (or hangs). */
-function fake(pages: number[], code: number, opts: { hang?: boolean; stderr?: string } = {}): Partial<CarsComDeps> {
+function fake(pages: number[], code: number, opts: { hang?: boolean; stderr?: string; echoArgs?: boolean } = {}): Partial<CarsComDeps> {
   let from = 0;
   const lines = pages.map((n) => { const s = `__CARSCOM_PAGE_RESULTS__${page(from, n)}__END_PAGE__`; from += n; return s; });
   const script = [
     `const NL = String.fromCharCode(10);`,
     `for (const l of ${JSON.stringify(lines)}) process.stdout.write(l + NL);`,
     `process.stderr.write(${JSON.stringify(opts.stderr ?? "[Cars.com] fake done")} + NL);`,
+    opts.echoArgs ? `process.stderr.write("[Cars.com] args " + process.argv.slice(2).join(" ") + NL);` : ``,
     opts.hang ? `setInterval(() => {}, 1000);` : `process.exit(${code});`,
   ].join("\n");
   const file = join(TMP, `fake${++fakeCounter}.js`); // a file, since Windows mangles quoted -e scripts
@@ -81,6 +83,10 @@ describe("scrapeCarsCom exit handling", () => {
     expect(err).toBeInstanceOf(ScraperTimeoutError);
     expect(streamed.length).toBe(30);
   }, 15_000);
+});
+
+test("the fetcher is given the shared model-year range", async () => {
+  await expect(scrapeCarsCom(undefined, undefined, fake([], 1, { echoArgs: true }))).rejects.toThrow(`args --years ${MODEL_YEAR_RANGE}`);
 });
 
 describe("Cars.com through refresh()", () => {
