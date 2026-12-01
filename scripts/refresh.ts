@@ -89,7 +89,8 @@ export type ScraperOutcome = "success" | "empty" | "error" | "timeout" | "incomp
  * A ScraperIncompleteError (page cap reached with pages left) is "incomplete".
  */
 export function withTimeout(
-  runScraper: (partialResults: RawListing[]) => Promise<RawListing[]>,
+  /** `isSettled()` turns true once a final status was sent; later progress must not overwrite it. */
+  runScraper: (partialResults: RawListing[], isSettled: () => boolean) => Promise<RawListing[]>,
   name: string,
   ms: number,
   log: (msg: string) => void,
@@ -107,7 +108,7 @@ export function withTimeout(
         resolve({ results: [...partialResults], outcome: "timeout", error: `Timed out after ${ms / 1000}s`, endMs });
       }
     }, ms);
-    runScraper(partialResults).then(
+    runScraper(partialResults, () => settled).then(
       (val) => {
         if (!settled) {
           settled = true;
@@ -190,16 +191,18 @@ export async function refresh(
     scraperTimings.map(({ scraper }) => {
       onScraperStatus?.(scraper.name, { status: "running", count: 0, startedAt: Date.now() });
       return withTimeout(
-        async (partialResults) => {
+        async (partialResults, isSettled) => {
+          // After a timeout the scraper may keep running; its late progress
+          // must not turn the final status back into "running".
           const r = await scraper.fn(
             (msg) => {
               log(msg);
-              onScraperStatus?.(scraper.name, { status: "running", count: partialResults.length, startedAt: 0, message: msg });
+              if (!isSettled()) onScraperStatus?.(scraper.name, { status: "running", count: partialResults.length, startedAt: 0, message: msg });
             },
             (batch) => {
               // Push streaming results into shared array as they arrive (timeout safety)
               partialResults.push(...batch);
-              onScraperStatus?.(scraper.name, { status: "running", count: partialResults.length, startedAt: 0 });
+              if (!isSettled()) onScraperStatus?.(scraper.name, { status: "running", count: partialResults.length, startedAt: 0 });
             },
           );
           // Push remaining results that weren't streamed (fetch-based scrapers)

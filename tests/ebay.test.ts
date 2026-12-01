@@ -232,6 +232,47 @@ describe("eBay through refresh()", () => {
     expect(status().status).toBe("error");
   });
 
+  test("a search that fails after the refresh timeout leaves the progress status at timeout", async () => {
+    const api = fakeApi(400, 200);
+    let searches = 0;
+    let rejected!: () => void;
+    const lateFailure = new Promise<void>((r) => { rejected = r; });
+    const fetch: EbayDeps["fetch"] = async (url, init) => {
+      if (url.includes("/item_summary/search") && ++searches === 2) {
+        await new Promise((r) => setTimeout(r, 1500));
+        setTimeout(rejected, 50);
+        throw new Error("ECONNRESET");
+      }
+      return api.deps.fetch(url, init);
+    };
+    const calls: string[] = [];
+    const shortDef: ScraperDef = { ...def({ ...api.deps, fetch }), timeout: 800 };
+    await refresh(undefined, undefined, (name, s) => { if (name === "eBay Motors") calls.push(s.status); }, { scrapers: [shortDef] });
+    await lateFailure;
+    expect(calls).toContain("timeout");
+    expect(calls[calls.length - 1]).toBe("timeout");
+    expect(status().status).toBe("timeout");
+  });
+
+  test("cars streamed after the refresh timeout leave the progress status at timeout", async () => {
+    const api = fakeApi(5, 200);
+    let streamedLate!: () => void;
+    const late = new Promise<void>((r) => { streamedLate = r; });
+    let details = 0;
+    const fetch: EbayDeps["fetch"] = async (url, init) => {
+      if (url.includes("/item/") && ++details === 5) {
+        await new Promise((r) => setTimeout(r, 1500));
+        setTimeout(streamedLate, 50);
+      }
+      return api.deps.fetch(url, init);
+    };
+    const calls: string[] = [];
+    const shortDef: ScraperDef = { ...def({ ...api.deps, fetch }), timeout: 800 };
+    await refresh(undefined, undefined, (name, s) => { if (name === "eBay Motors") calls.push(s.status); }, { scrapers: [shortDef] });
+    await late;
+    expect(calls[calls.length - 1]).toBe("timeout");
+  });
+
   test("the page cap through refresh(): streamed cars are saved and the log says incomplete", async () => {
     const api = fakeApi(55, 5);
     await refresh(undefined, undefined, undefined, { scrapers: [def(api.deps)] });
