@@ -9,9 +9,12 @@ human browsing and avoid Akamai rate-limiting.
 
 Outputs JSON array of inventory items to stdout between markers.
 
-Exit codes: 0 complete, 2 blocked, 4 pagination stopped before the last
-page (no Next link), 5 page state missing. Per-page markers already printed
-are flushed before a non-zero exit, so the caller keeps those pages.
+Exit codes: 0 complete, 1 crashed, 2 blocked, 4 pages lost (no Next link
+before the last page, a 2-page no-new-items stall short of the total, or a
+short count after a page that repeated earlier results), 5 a page had no
+state. The first failure sets the code; the last stderr line is
+"[Edmunds] FAILED: <reason>". Per-page markers already printed are flushed
+before a non-zero exit, so the caller keeps those pages.
 """
 
 import nodriver as uc

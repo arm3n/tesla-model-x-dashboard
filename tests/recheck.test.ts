@@ -285,6 +285,7 @@ describe("re-check status from the Edmunds per-VIN run", () => {
     expect(r.log.status).toBe("error");
     expect(r.log.errorMessage).toStartWith("fetcher exited with code 2");
     expect(r.progress.status).toBe("error");
+    expect(r.progress.message).toBe("fetcher exited with code 2");
   });
 
   test("the fetcher cannot start: error", async () => {
@@ -293,6 +294,7 @@ describe("re-check status from the Edmunds per-VIN run", () => {
     expect(r.log.status).toBe("error");
     expect(r.log.errorMessage).toMatch(/^Could not start fetcher/);
     expect(r.progress.status).toBe("error");
+    expect(r.progress.message).toMatch(/^Could not start fetcher/);
   });
 
   test("one VIN blocked: incomplete, 1 of 2 VINs not checked", async () => {
@@ -306,6 +308,8 @@ describe("re-check status from the Edmunds per-VIN run", () => {
   test("one VIN never answered (unchecked): incomplete", async () => {
     const r = await run(fakeVdp(notFound(A)));
     expect(r.log.status).toBe("incomplete");
+    expect(r.log.errorMessage).toStartWith("1 of 2 VINs not checked");
+    expect(r.progress.status).toBe("incomplete");
     expect(r.progress.message).toBe("1 of 2 VINs not checked");
   });
 

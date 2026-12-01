@@ -5,9 +5,11 @@ nodriver handles Akamai Bot Manager; the browser's fetch calls the API.
 
 Outputs JSON array of inventory items to stdout between markers.
 
-Exit codes: 0 complete, 2 blocked by Akamai, 3 API error, 4 pagination
-stopped before the reported total. Per-page markers already printed are
-flushed before a non-zero exit, so the caller keeps those pages.
+Exit codes: 0 complete, 1 crashed, 2 blocked by Akamai, 3 API error,
+4 pagination stopped before the reported total. The first failure sets the
+code; the last stderr line is "[Tesla] FAILED: <reason>". Per-page markers
+already printed are flushed before a non-zero exit, so the caller keeps
+those pages.
 """
 
 import nodriver as uc

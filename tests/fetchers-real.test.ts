@@ -78,6 +78,7 @@ class Page:
             if "vehicledetail" in self.url:
                 d = self.detail()
                 if d == "error": raise RuntimeError("detail page\ncrashed")
+                if d == "error_blank": raise RuntimeError("")
                 if d == "empty": return None
                 if d == "no_vin": return json.dumps({"vin": ""})
                 return json.dumps({"vin": vin(self.index())})
@@ -103,7 +104,7 @@ class Browser:
 
 fake = types.ModuleType("nodriver")
 async def start(**_k):
-    if S.get("crash_on_start"): raise RuntimeError(S["crash_on_start"])
+    if "crash_on_start" in S: raise RuntimeError(S["crash_on_start"])
     return Browser()
 fake.start = start
 fake.cdp = types.SimpleNamespace(runtime=types.SimpleNamespace(evaluate=lambda **k: k["expression"]))
@@ -172,6 +173,11 @@ describe("tesla-fetch.py", () => {
   test("an uncaught exception exits 1 with the message on one line", async () => {
     const r = await run("tesla", { crash_on_start: "chrome\n  not found" });
     expectError(r, 1, /FAILED: Crashed: chrome not found/);
+  });
+
+  test("an uncaught exception with an empty message names the exception type", async () => {
+    const r = await run("tesla", { crash_on_start: "" });
+    expectError(r, 1, /FAILED: Crashed: RuntimeError/);
   });
 
   test("healthy control: two pages reach the total, exit 0, no FAILED line", async () => {
@@ -248,6 +254,11 @@ describe("cars-com-fetch.py", () => {
     const r = await run("cars", { search: [6], details: { "2": "error" } });
     expectError(r, 3, /FAILED: Detail 3\/6 error: detail page crashed/);
     expect(r.cars.length).toBe(5);
+  });
+
+  test("a detail exception with an empty message names the exception type", async () => {
+    const r = await run("cars", { search: [3], details: { "1": "error_blank" } });
+    expectError(r, 3, /FAILED: Detail 2\/3 error: RuntimeError/);
   });
 
   test("one empty-evaluate detail: exit 3", async () => {

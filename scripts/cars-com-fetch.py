@@ -5,10 +5,13 @@ nodriver bypasses Cars.com's bot detection that blocks plain fetch/curl.
 
 Outputs JSON array of listings to stdout between markers.
 
-Exit codes: 0 complete, 2 blocked, 3 detail fetch interrupted (5 failures in
-a row), 5 search data missing, 6 stopped at the search-page or detail cap
-with more left. Markers already printed are flushed before a non-zero exit,
-so the caller keeps those results.
+Exit codes: 0 complete, 1 crashed, 2 blocked (a search or detail page),
+3 a detail page failed (exception or no data; 5 failures in a row also stop
+the detail phase early), 5 search data missing, 6 stopped at the search-page
+or detail cap with more left and nothing else failed. The first failure sets
+the code; the last stderr line is "[Cars.com] FAILED: <reason>". Markers
+already printed are flushed before a non-zero exit, so the caller keeps
+those results.
 """
 
 import nodriver as uc
