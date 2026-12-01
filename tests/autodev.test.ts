@@ -7,6 +7,7 @@ import { getDb, closeDb, getScraperLogs } from "../src/db.ts";
 import { refresh, type ScraperDef } from "../scripts/refresh.ts";
 import { scrapeAutoDev, MAX_PAGES, type AutoDevDeps } from "../src/scraper/auto-dev.ts";
 import { ScraperIncompleteError } from "../src/scraper/types.ts";
+import { MODEL_YEAR_RANGE } from "../src/scraper/model-years.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "tmxd-autodev-"));
 let dbCounter = 0;
@@ -37,10 +38,11 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
  * `onPage(page)` can return a Response to override that page (errors, repeats).
  */
 function fakeApi(total: number, pageRows: number, onPage?: (page: number) => Response | null) {
-  const calls: { page: number; signal: boolean }[] = [];
+  const calls: { page: number; signal: boolean; years: string | null }[] = [];
   const fetch: AutoDevDeps["fetch"] = async (url, init) => {
-    const page = Number(new URL(url).searchParams.get("page"));
-    calls.push({ page, signal: init?.signal instanceof AbortSignal });
+    const q = new URL(url).searchParams;
+    const page = Number(q.get("page"));
+    calls.push({ page, signal: init?.signal instanceof AbortSignal, years: q.get("vehicle.year") });
     const override = onPage?.(page);
     if (override) return override;
     const start = (page - 1) * pageRows;
@@ -59,6 +61,7 @@ describe("scrapeAutoDev paging", () => {
     expect(streamed.length).toBe(95);
     expect(api.calls.map((c) => c.page)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     expect(api.calls.every((c) => c.signal)).toBe(true);
+    expect(api.calls.every((c) => c.years === MODEL_YEAR_RANGE)).toBe(true);
   });
 
   test("healthy control: full 100-row pages", async () => {

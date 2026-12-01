@@ -7,6 +7,7 @@ import { getDb, closeDb, getScraperLogs } from "../src/db.ts";
 import { refresh, type ScraperDef } from "../scripts/refresh.ts";
 import { scrapeMarketCheck, MAX_PAGES, type MarketCheckDeps } from "../src/scraper/marketcheck.ts";
 import { ScraperIncompleteError } from "../src/scraper/types.ts";
+import { MODEL_YEAR_RANGE } from "../src/scraper/model-years.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "tmxd-marketcheck-"));
 let dbCounter = 0;
@@ -37,12 +38,12 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
  * `onPage(page)` can return a Response to override that page (errors, repeats).
  */
 function fakeApi(total: number, pageRows: number, onPage?: (page: number, start: number) => Response | null) {
-  const calls: { start: number; rows: number; signal: boolean }[] = [];
+  const calls: { start: number; rows: number; signal: boolean; years: string | null }[] = [];
   const fetch: MarketCheckDeps["fetch"] = async (url, init) => {
     const q = new URL(url).searchParams;
     const start = Number(q.get("start"));
     const rows = Number(q.get("rows"));
-    calls.push({ start, rows, signal: init?.signal instanceof AbortSignal });
+    calls.push({ start, rows, signal: init?.signal instanceof AbortSignal, years: q.get("year_range") });
     const override = onPage?.(calls.length, start);
     if (override) return override;
     const n = Math.max(0, Math.min(pageRows, rows, total - start));
@@ -62,6 +63,7 @@ describe("scrapeMarketCheck paging", () => {
     expect(api.calls.length).toBe(36);
     expect(api.calls.map((c) => c.start).slice(0, 3)).toEqual([0, 10, 20]);
     expect(api.calls.every((c) => c.signal)).toBe(true); // each fetch has a timeout signal
+    expect(api.calls.every((c) => c.years === MODEL_YEAR_RANGE)).toBe(true);
   });
 
   test("healthy control: full 100-row pages", async () => {

@@ -1,4 +1,5 @@
 import type { RawListing } from "./types.ts";
+import { MODEL_YEARS } from "./model-years.ts";
 
 const API_URL = "https://www.autotrader.com/rest/lsc/listing";
 
@@ -77,8 +78,8 @@ async function fetchAutotraderPage(
       makeCode: "TESLA",
       modelCode: "TESMODX",
       listingType: "USED",
-      startYear: "2023",
-      endYear: "2026",
+      startYear: String(MODEL_YEARS.min),
+      endYear: String(MODEL_YEARS.max),
       searchRadius: "0",
       maxMileage: "50000",
       zip: "10001",
@@ -283,7 +284,7 @@ async function scrapeAutotraderPlaywright(): Promise<RawListing[]> {
     });
 
     await page.goto(
-      "https://www.autotrader.com/cars-for-sale/used-cars/tesla/model-x?startYear=2023&endYear=2026&maxMileage=50000&searchRadius=0&zip=10001&numRecords=100",
+      `https://www.autotrader.com/cars-for-sale/used-cars/tesla/model-x?startYear=${MODEL_YEARS.min}&endYear=${MODEL_YEARS.max}&maxMileage=50000&searchRadius=0&zip=10001&numRecords=100`,
       { waitUntil: "networkidle", timeout: 30_000 }
     );
 
