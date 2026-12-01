@@ -1,5 +1,5 @@
 import * as cheerio from "cheerio";
-import type { RawListing } from "./types.ts";
+import { ScraperIncompleteError, type RawListing } from "./types.ts";
 import { runScraperInNode } from "./run-in-node.ts";
 import { MODEL_YEARS } from "./model-years.ts";
 
@@ -15,9 +15,21 @@ const FETCH_HEADERS = {
   "Sec-Ch-Ua-Platform": '"Windows"',
 };
 
-function delay(ms: number) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+const FETCH_TIMEOUT_MS = 20_000;
+
+/** Injectable for tests: no test ever reaches the real site. */
+export interface TrueCarDeps {
+  fetch: (url: string, init?: RequestInit) => Promise<Response>;
+  sleep: (ms: number) => Promise<void>;
+  /** Run the page loop in this process even under Bun (tests only). */
+  inProcess: boolean;
 }
+
+const realDeps = (): TrueCarDeps => ({
+  fetch: (url, init) => fetch(url, init),
+  sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  inProcess: false,
+});
 
 function extractFromHtml(html: string): RawListing[] {
   const $ = cheerio.load(html);
@@ -154,11 +166,29 @@ function extractFromHtml(html: string): RawListing[] {
   return listings;
 }
 
-export async function scrapeTrueCar(): Promise<RawListing[]> {
+/**
+ * Page through TrueCar's search results.
+ *
+ * - Each page's new listings stream through onPartialResults first.
+ * - A non-OK page or a fetch error throws, after the earlier pages were
+ *   streamed (previously it stopped and reported success).
+ * - Stopping at the page cap while pages still bring new cars throws
+ *   ScraperIncompleteError.
+ */
+export async function scrapeTrueCar(
+  onProgress?: (msg: string) => void,
+  onPartialResults?: (batch: RawListing[]) => void,
+  deps: Partial<TrueCarDeps> = {},
+): Promise<RawListing[]> {
+  const d = { ...realDeps(), ...deps };
   // Bun's TLS fingerprint gets blocked by TrueCar — delegate to Node.js
-  if (typeof globalThis.Bun !== "undefined") {
+  if (typeof globalThis.Bun !== "undefined" && !d.inProcess) {
     return runScraperInNode("truecar");
   }
+  const log = (msg: string) => {
+    console.log(msg);
+    onProgress?.(msg);
+  };
 
   const results: RawListing[] = [];
   const seenVins = new Set<string>();
@@ -167,51 +197,54 @@ export async function scrapeTrueCar(): Promise<RawListing[]> {
   for (let pg = 1; pg <= maxPages; pg++) {
     const url = pg === 1 ? BASE_URL : `${BASE_URL}?page=${pg}`;
 
+    let res: Response;
     try {
-      const res = await fetch(url, { headers: FETCH_HEADERS });
-      if (!res.ok) {
-        console.log(`[TrueCar] Page ${pg} returned ${res.status}, stopping`);
-        break;
-      }
-
-      const html = await res.text();
-      const pageListings = extractFromHtml(html);
-
-      if (pageListings.length === 0) {
-        console.log(`[TrueCar] No listings on page ${pg}, stopping`);
-        break;
-      }
-
-      // Deduplicate: stop if page returns only already-seen VINs
-      let newCount = 0;
-      for (const listing of pageListings) {
-        if (!seenVins.has(listing.vin)) {
-          seenVins.add(listing.vin);
-          results.push(listing);
-          newCount++;
-        }
-      }
-
-      console.log(`[TrueCar] Page ${pg}: ${newCount} new / ${pageListings.length} total (${results.length} collected)`);
-
-      if (newCount === 0) {
-        console.log(`[TrueCar] No new listings on page ${pg}, stopping`);
-        break;
-      }
+      res = await d.fetch(url, { headers: FETCH_HEADERS, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
     } catch (err) {
-      console.error(`[TrueCar] Error on page ${pg}:`, err);
+      throw new Error(`[TrueCar] Fetch failed on page ${pg} after ${results.length} listings: ${String(err).slice(0, 200)}`);
+    }
+    if (!res.ok) {
+      throw new Error(`[TrueCar] Page ${pg} returned ${res.status} after ${results.length} listings`);
+    }
+
+    const html = await res.text();
+    const pageListings = extractFromHtml(html);
+
+    if (pageListings.length === 0) {
+      log(`[TrueCar] No listings on page ${pg}, stopping`);
       break;
     }
 
-    if (pg < maxPages) {
-      await delay(2000 + Math.random() * 1500);
+    // Deduplicate: stop if page returns only already-seen VINs
+    const batch: RawListing[] = [];
+    for (const listing of pageListings) {
+      if (!seenVins.has(listing.vin)) {
+        seenVins.add(listing.vin);
+        batch.push(listing);
+      }
     }
+    results.push(...batch);
+    if (batch.length > 0) onPartialResults?.(batch);
+
+    log(`[TrueCar] Page ${pg}: ${batch.length} new / ${pageListings.length} total (${results.length} collected)`);
+
+    if (batch.length === 0) {
+      log(`[TrueCar] No new listings on page ${pg}, stopping`);
+      break;
+    }
+    if (pg === maxPages) {
+      throw new ScraperIncompleteError(
+        `[TrueCar] Stopped at the ${maxPages}-page cap with ${results.length} listings and pages left`,
+      );
+    }
+
+    await d.sleep(2000 + Math.random() * 1500);
   }
 
   if (results.length === 0) {
-    console.log("[TrueCar] 0 listings found");
+    log("[TrueCar] 0 listings found");
   } else {
-    console.log(`[TrueCar] Done — ${results.length} listings`);
+    log(`[TrueCar] Done — ${results.length} listings`);
   }
   return results;
 }
