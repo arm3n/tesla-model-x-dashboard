@@ -127,8 +127,8 @@ export function decodeOptionCodes(codes: string[]): DecodedOptions {
       hasHw4 = false;
     }
 
-    if (AP_CODES[code]) {
-      autopilot = AP_CODES[code];
+    if (AP_CODES[c]) {
+      autopilot = AP_CODES[c];
     }
   }
 

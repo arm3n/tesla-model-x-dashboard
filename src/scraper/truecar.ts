@@ -2,6 +2,7 @@ import * as cheerio from "cheerio";
 import { ScraperIncompleteError, type RawListing } from "./types.ts";
 import { runScraperInNode } from "./run-in-node.ts";
 import { MODEL_YEARS } from "./model-years.ts";
+import { parseNumber } from "./parse-number.ts";
 
 const BASE_URL = `https://www.truecar.com/used-cars-for-sale/listings/tesla/model-x/year-${MODEL_YEARS.min}-max-year-${MODEL_YEARS.max}/max-mileage-50000/`;
 
@@ -84,8 +85,8 @@ function extractFromHtml(html: string): RawListing[] {
           vin,
           source: "truecar",
           url,
-          price: parseFloat(item.offers?.price ?? "0") || 0,
-          mileage: parseInt(item.mileageFromOdometer?.value ?? "0", 10) || 0,
+          price: parseNumber(item.offers?.price),
+          mileage: parseNumber(item.mileageFromOdometer?.value),
           year: parseInt(item.releaseDate ?? item.vehicleModelDate ?? "0", 10) || 0,
           trim: item.trim ?? item.vehicleConfiguration ?? "",
           exteriorColor: item.color ?? "",
@@ -121,11 +122,11 @@ function extractFromHtml(html: string): RawListing[] {
       const cardUrl = href.startsWith("http") ? href : `https://www.truecar.com${href}`;
 
       const priceText = card.find('[data-test="vehicleCardPricingPrice"], [data-test="vehicleCardPricingBlockPrice"], [data-qa="price"]').text();
-      const price = parseInt(priceText.replace(/[^0-9]/g, ""), 10) || 0;
+      const price = parseNumber(priceText);
 
       const cardText = card.text();
       const mileageMatch = cardText.match(/([\d,]+)\s*mi(?:\s|·)/);
-      const mileage = parseInt((mileageMatch?.[1] ?? "").replace(/,/g, ""), 10) || 0;
+      const mileage = parseNumber(mileageMatch?.[1]);
 
       const title = card.find('[data-test="vehicleCardInfo"], [data-test="vehicleCardTrim"], h2, h3').text().trim();
       const yearMatch = title.match(/(\d{4})/);

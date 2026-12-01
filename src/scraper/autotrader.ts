@@ -1,5 +1,6 @@
 import type { RawListing } from "./types.ts";
 import { MODEL_YEARS } from "./model-years.ts";
+import { parseNumber } from "./parse-number.ts";
 
 const API_URL = "https://www.autotrader.com/rest/lsc/listing";
 
@@ -156,7 +157,7 @@ async function fetchAutotraderPage(
     // Autotrader API uses complex objects: {name}, {value}, {label}, etc.
     const safeNum = (v: unknown): number => {
       if (typeof v === "number") return v;
-      if (typeof v === "string") return parseInt(v.replace(/[^0-9]/g, ""), 10) || 0;
+      if (typeof v === "string") return parseNumber(v);
       if (v && typeof v === "object" && "value" in v) return safeNum((v as any).value);
       return 0;
     };
