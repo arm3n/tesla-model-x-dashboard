@@ -16,6 +16,18 @@ import json
 import sys
 
 
+def parse_years(argv, default=(2023, 2027)):
+    """Model-year range from `--years MIN-MAX` (the TS wrapper passes it)."""
+    if "--years" in argv:
+        i = argv.index("--years")
+        lo, hi = argv[i + 1].split("-")
+        return int(lo), int(hi)
+    return default
+
+
+YEAR_MIN, YEAR_MAX = parse_years(sys.argv)
+
+
 API_PATH = "/inventory/api/v4/inventory-results"
 
 QUERY_TEMPLATE = {
@@ -23,7 +35,7 @@ QUERY_TEMPLATE = {
         "model": "mx",
         "condition": "used",
         "options": {
-            "Year": [2023, 2024, 2025, 2026]
+            "Year": list(range(YEAR_MIN, YEAR_MAX + 1))
         },
         "arrangeby": "Price",
         "order": "asc",
@@ -115,7 +127,7 @@ async def _run(browser):
     batch_size = 50
     exit_code = 0
 
-    print("[Tesla] Fetching inventory via API (2023-2026 only)...", file=sys.stderr)
+    print(f"[Tesla] Fetching inventory via API ({YEAR_MIN}-{YEAR_MAX} only)...", file=sys.stderr)
 
     while True:
         data = await fetch_api_page(page, offset, batch_size)

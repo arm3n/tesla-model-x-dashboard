@@ -3,6 +3,7 @@ import { decodeOptionCodes } from "../vin/option-codes.ts";
 import { resolve, dirname } from "path";
 import { fileURLToPath } from "url";
 import { killProcessTree } from "./process-util.ts";
+import { MODEL_YEAR_RANGE } from "./model-years.ts";
 
 const __dir =
   typeof (import.meta as any).dir === "string"
@@ -125,7 +126,7 @@ export async function scrapeTesla(
   const d: TeslaDeps = { cmd: ["python", FETCH_SCRIPT], timeoutMs: 175_000, ...deps };
   console.log("[Tesla] Launching Python scraper (nodriver)...");
 
-  const proc = Bun.spawn(d.cmd, {
+  const proc = Bun.spawn([...d.cmd, "--years", MODEL_YEAR_RANGE], {
     cwd: PROJECT_ROOT,
     stdout: "pipe",
     stderr: "pipe",

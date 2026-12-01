@@ -20,6 +20,18 @@ import json
 import sys
 import random
 
+
+def parse_years(argv, default=(2023, 2027)):
+    """Model-year range from `--years MIN-MAX` (the TS wrapper passes it)."""
+    if "--years" in argv:
+        i = argv.index("--years")
+        lo, hi = argv[i + 1].split("-")
+        return int(lo), int(hi)
+    return default
+
+
+YEAR_MIN, YEAR_MAX = parse_years(sys.argv)
+
 # JS to extract inventory data from Edmunds' Redux store
 EXTRACT_STATE_JS = """
 (() => {
@@ -215,12 +227,12 @@ async def main():
 
 async def _run(browser):
 
-    # Filter year=2023-2026: HW4 started late 2023, everything older is filtered
+    # Filter by model year: HW4 started late 2023, everything older is filtered
     # out by the HW4 check anyway. Reduces pages from ~64 to ~11.
     base_url = (
         "https://www.edmunds.com/inventory/srp.html"
         "?inventorytype=used&make=tesla&model=tesla|model-x"
-        "&trim=plaid&radius=6000&sort=price%3Aasc&year=2023-2026"
+        f"&trim=plaid&radius=6000&sort=price%3Aasc&year={YEAR_MIN}-{YEAR_MAX}"
         "&maxMileage=50000&maxPrice=85000"
     )
 
