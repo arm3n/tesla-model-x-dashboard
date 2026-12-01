@@ -1,6 +1,7 @@
 import { resolve, dirname } from "path";
 import { fileURLToPath } from "url";
-import type { RawListing } from "./types.ts";
+import { ScraperIncompleteError, ScraperTimeoutError, type RawListing } from "./types.ts";
+import { killProcessTree } from "./process-util.ts";
 
 // Compatible with both Bun (import.meta.dir) and Node.js (import.meta.url)
 const __dir =
@@ -14,85 +15,159 @@ const RUNNER_SCRIPT = resolve(PROJECT_ROOT, "scripts/pw-scraper-runner.ts");
 const MAX_RETRIES = 1;
 const SUSPECT_DURATION_MS = 2000; // 0 results in under 2s is suspicious
 
+/** Protocol shared with scripts/pw-scraper-runner.ts. */
+export const PW_PAGE_START = "__PW_PAGE__";
+export const PW_PAGE_END = "__PW_PAGE_END__";
+export const PW_RESULTS_START = "__PW_RESULTS_START__";
+export const PW_RESULTS_END = "__PW_RESULTS_END__";
+/** Runner exit code for ScraperIncompleteError (page cap reached with pages left). */
+export const PW_EXIT_INCOMPLETE = 6;
+
+/** Injectable for tests: the command to run and the timeout. */
+export interface NodeRunnerOpts {
+  cmd: string[];
+  timeoutMs: number;
+}
+
 /**
- * Runs a Playwright scraper in a Node.js subprocess (via tsx).
- * This is necessary because Bun cannot launch Playwright browsers.
- * This function is only called from Bun — in Node.js the scrapers run directly.
+ * Runs a scraper in a Node.js subprocess (via tsx).
+ * This is necessary because Bun cannot launch Playwright browsers and Bun's
+ * TLS fingerprint is blocked by some sites. Only called from Bun.
  *
- * Throws on failure so the refresh pipeline can log it as an error.
- * Retries once if the subprocess fails or returns 0 results suspiciously fast.
+ * - stdout is read as it arrives; each per-page marker is forwarded through
+ *   onPartialResults straight away.
+ * - A non-zero exit throws (exit 6 as ScraperIncompleteError). It is retried
+ *   once only if no pages arrived, so pages are never forwarded twice.
+ * - On timeout the whole process tree is killed and ScraperTimeoutError is
+ *   thrown after the pages already forwarded.
  */
 export async function runScraperInNode(
-  scraperName: string
+  scraperName: string,
+  onPartialResults?: (batch: RawListing[]) => void,
+  opts: Partial<NodeRunnerOpts> = {},
 ): Promise<RawListing[]> {
+  const o: NodeRunnerOpts = { cmd: ["npx", "tsx", RUNNER_SCRIPT, scraperName], timeoutMs: 55_000, ...opts };
+
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
     const label = attempt > 0 ? `[${scraperName}] (retry ${attempt})` : `[${scraperName}]`;
     console.log(`${label} Delegating to Node.js subprocess...`);
 
     const startMs = Date.now();
-    const proc = Bun.spawn(["npx", "tsx", RUNNER_SCRIPT, scraperName], {
+    const proc = Bun.spawn(o.cmd, {
       cwd: PROJECT_ROOT,
       stdout: "pipe",
       stderr: "pipe",
       env: { ...process.env },
     });
 
-    // 55s timeout — kill subprocess before the 60s refresh-level timeout
+    // Kill the whole tree (tsx -> node -> browser) before the refresh-level timeout
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      proc.kill();
-    }, 55_000);
+      killProcessTree(proc.pid);
+    }, o.timeoutMs);
 
-    const [stdout, stderr] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-    ]);
+    const streamed: RawListing[] = [];
+    let stdoutBuf = "";
+    let finalJson: string | null = null;
 
+    // Pull complete page markers out of the buffer; log the other lines.
+    const drain = (final: boolean) => {
+      while (true) {
+        const start = stdoutBuf.indexOf(PW_PAGE_START);
+        const resStart = stdoutBuf.indexOf(PW_RESULTS_START);
+        if (start !== -1 && (resStart === -1 || start < resStart)) {
+          const end = stdoutBuf.indexOf(PW_PAGE_END, start);
+          if (end === -1) break; // wait for the rest of this page
+          logLines(stdoutBuf.slice(0, start));
+          const json = stdoutBuf.slice(start + PW_PAGE_START.length, end);
+          stdoutBuf = stdoutBuf.slice(end + PW_PAGE_END.length);
+          try {
+            const batch = JSON.parse(json) as RawListing[];
+            if (batch.length > 0) {
+              streamed.push(...batch);
+              onPartialResults?.(batch);
+            }
+          } catch (err) {
+            console.error(`${label} Failed to parse page marker: ${(err as Error).message}`);
+          }
+          continue;
+        }
+        if (resStart !== -1) {
+          const resEnd = stdoutBuf.indexOf(PW_RESULTS_END, resStart);
+          if (resEnd === -1) break;
+          logLines(stdoutBuf.slice(0, resStart));
+          finalJson = stdoutBuf.slice(resStart + PW_RESULTS_START.length, resEnd).trim();
+          stdoutBuf = stdoutBuf.slice(resEnd + PW_RESULTS_END.length);
+          continue;
+        }
+        // No marker in progress: log complete lines and keep the last partial
+        // line (the runner starts every marker on a new line, so a marker
+        // that is still arriving is always in that partial line).
+        const nl = stdoutBuf.lastIndexOf("\n");
+        if (final) { logLines(stdoutBuf); stdoutBuf = ""; }
+        else if (nl !== -1) {
+          logLines(stdoutBuf.slice(0, nl));
+          stdoutBuf = stdoutBuf.slice(nl + 1);
+        }
+        break;
+      }
+    };
+
+    const stdoutDone = (async () => {
+      const reader = proc.stdout.getReader();
+      const dec = new TextDecoder();
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          stdoutBuf += dec.decode(value, { stream: true });
+          drain(false);
+        }
+      } catch {}
+      drain(true);
+    })();
+    const stderrDone = new Response(proc.stderr).text().catch(() => "");
+
+    const [, stderr] = await Promise.all([stdoutDone, stderrDone]);
     const exitCode = await proc.exited;
     clearTimeout(timer);
     const durationMs = Date.now() - startMs;
 
-    // Log stderr (contains console.log output from the scraper)
-    if (stderr.trim()) {
-      for (const line of stderr.trim().split("\n")) {
-        console.log(line);
-      }
-    }
+    logLines(stderr);
+    const errTail = stderr.trim().slice(-300);
 
     if (timedOut) {
-      throw new Error(`Subprocess timed out after 55s`);
+      throw new ScraperTimeoutError(
+        `Subprocess timed out after ${o.timeoutMs / 1000}s with ${streamed.length} partial listings`,
+      );
     }
 
     if (exitCode !== 0) {
-      const errTail = stderr.trim().slice(-300);
-      if (attempt < MAX_RETRIES) {
+      if (exitCode === PW_EXIT_INCOMPLETE) {
+        throw new ScraperIncompleteError(`Stopped at a cap after ${streamed.length} listings: ${errTail}`);
+      }
+      if (attempt < MAX_RETRIES && streamed.length === 0) {
         console.log(`${label} Subprocess exited with code ${exitCode}, retrying...`);
         continue;
       }
-      throw new Error(`Subprocess exited with code ${exitCode}: ${errTail}`);
+      throw new Error(`Subprocess exited with code ${exitCode} after ${streamed.length} listings: ${errTail}`);
     }
 
-    // Extract JSON results between markers
-    const startMarker = "__PW_RESULTS_START__";
-    const endMarker = "__PW_RESULTS_END__";
-    const startIdx = stdout.indexOf(startMarker);
-    const endIdx = stdout.indexOf(endMarker);
+    // Pages were streamed: they are the result (the final block repeats them).
+    if (streamed.length > 0) return streamed;
 
-    if (startIdx === -1 || endIdx === -1) {
-      const outTail = stdout.slice(-300);
+    if (finalJson === null) {
       if (attempt < MAX_RETRIES) {
         console.log(`${label} No result markers in output, retrying...`);
         continue;
       }
-      throw new Error(`No result markers in subprocess output. tail: ${outTail}`);
+      throw new Error(`No result markers in subprocess output. stderr tail: ${errTail}`);
     }
-
-    const jsonStr = stdout.slice(startIdx + startMarker.length, endIdx).trim();
 
     let results: RawListing[];
     try {
-      results = JSON.parse(jsonStr) as RawListing[];
+      results = JSON.parse(finalJson) as RawListing[];
     } catch (err) {
       if (attempt < MAX_RETRIES) {
         console.log(`${label} Failed to parse JSON, retrying...`);
@@ -115,4 +190,10 @@ export async function runScraperInNode(
 
   // Unreachable, but satisfy TypeScript
   return [];
+}
+
+function logLines(text: string) {
+  for (const line of text.split("\n")) {
+    if (line.trim()) console.log(line.trimEnd());
+  }
 }

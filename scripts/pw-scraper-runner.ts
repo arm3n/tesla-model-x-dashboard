@@ -1,11 +1,18 @@
 /**
- * This script is executed by Node.js (via tsx) to run Playwright scrapers.
- * Bun cannot launch Playwright browsers due to a pipe communication bug,
- * so we delegate browser-based scraping to Node.js subprocesses.
+ * This script is executed by Node.js (via tsx) to run scrapers that cannot
+ * run under Bun (Playwright browsers, TLS fingerprinting).
  *
  * Usage: npx tsx scripts/pw-scraper-runner.ts <scraper-name>
- * Output: JSON array of RawListing[] on stdout
+ * Output (stdout), read by src/scraper/run-in-node.ts:
+ *   - one `__PW_PAGE__<json>__PW_PAGE_END__` line per page, as soon as the
+ *     scraper streams it (scrapers that take onPartialResults);
+ *   - on success, the full result between __PW_RESULTS_START__/END__.
+ * Exit codes: 0 success, 6 stopped at a page cap with pages left
+ * (ScraperIncompleteError), 1 any other error. Pages already printed stay
+ * printed, so the caller keeps them.
  */
+
+import { ScraperIncompleteError } from "../src/scraper/types.ts";
 
 const scraperName = process.argv[2];
 
@@ -14,13 +21,18 @@ if (!scraperName) {
   process.exit(1);
 }
 
+/** Print one page marker on its own line. */
+function emitPage(batch: unknown[]) {
+  process.stdout.write("\n__PW_PAGE__" + JSON.stringify(batch) + "__PW_PAGE_END__\n");
+}
+
 async function run() {
   let results: any[];
 
   switch (scraperName) {
     case "ebay": {
       const { scrapeEbayMotors } = await import("../src/scraper/ebay-motors.ts");
-      results = await scrapeEbayMotors();
+      results = await scrapeEbayMotors(undefined, emitPage);
       break;
     }
     case "cars.com": {
@@ -36,7 +48,7 @@ async function run() {
     }
     case "truecar": {
       const { scrapeTrueCar } = await import("../src/scraper/truecar.ts");
-      results = await scrapeTrueCar();
+      results = await scrapeTrueCar(undefined, emitPage);
       break;
     }
     default:
@@ -52,6 +64,7 @@ async function run() {
 }
 
 run().catch((err) => {
-  console.error(`[pw-runner] Fatal error running ${scraperName}:`, err);
-  process.exit(1);
+  console.error(`[pw-runner] Error running ${scraperName}:`, err instanceof Error ? err.message : err);
+  // Let stdout drain (page markers) before exiting
+  process.stdout.write("", () => process.exit(err instanceof ScraperIncompleteError ? 6 : 1));
 });

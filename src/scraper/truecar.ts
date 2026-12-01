@@ -183,7 +183,7 @@ export async function scrapeTrueCar(
   const d = { ...realDeps(), ...deps };
   // Bun's TLS fingerprint gets blocked by TrueCar — delegate to Node.js
   if (typeof globalThis.Bun !== "undefined" && !d.inProcess) {
-    return runScraperInNode("truecar");
+    return runScraperInNode("truecar", onPartialResults);
   }
   const log = (msg: string) => {
     console.log(msg);
