@@ -5,40 +5,49 @@ const TOKEN_URL = "https://api.ebay.com/identity/v1/oauth2/token";
 const SEARCH_URL =
   "https://api.ebay.com/buy/browse/v1/item_summary/search";
 const ITEM_URL = "https://api.ebay.com/buy/browse/v1/item";
+const FETCH_TIMEOUT_MS = 30_000;
 
-let cachedToken: { token: string; expiresAt: number } | null = null;
-
-function delay(ms: number) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+/** Injectable for tests: no test ever reaches the real API. */
+export interface EbayDeps {
+  fetch: (url: string, init?: RequestInit) => Promise<Response>;
+  sleep: (ms: number) => Promise<void>;
+  clientId: string | undefined;
+  clientSecret: string | undefined;
 }
 
-async function getAppToken(): Promise<string> {
-  if (cachedToken && Date.now() < cachedToken.expiresAt) {
+const realDeps = (): EbayDeps => ({
+  fetch: (url, init) => fetch(url, init),
+  sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  clientId: process.env.EBAY_CLIENT_ID,
+  clientSecret: process.env.EBAY_CLIENT_SECRET,
+});
+
+/** Token cache, keyed by client id so a different account never reuses it. */
+let cachedToken: { clientId: string; token: string; expiresAt: number } | null = null;
+
+async function getAppToken(d: EbayDeps): Promise<string> {
+  const clientId = d.clientId!;
+  if (cachedToken && cachedToken.clientId === clientId && Date.now() < cachedToken.expiresAt) {
     return cachedToken.token;
   }
 
-  const clientId = process.env.EBAY_CLIENT_ID;
-  const clientSecret = process.env.EBAY_CLIENT_SECRET;
-  if (!clientId || !clientSecret) {
-    throw new Error("EBAY_CLIENT_ID and EBAY_CLIENT_SECRET must be set");
-  }
-
-  const credentials = Buffer.from(`${clientId}:${clientSecret}`).toString(
+  const credentials = Buffer.from(`${clientId}:${d.clientSecret}`).toString(
     "base64"
   );
 
-  const res = await fetch(TOKEN_URL, {
+  const res = await d.fetch(TOKEN_URL, {
     method: "POST",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
       Authorization: `Basic ${credentials}`,
     },
     body: "grant_type=client_credentials&scope=https%3A%2F%2Fapi.ebay.com%2Foauth%2Fapi_scope",
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
 
   if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`eBay OAuth failed (${res.status}): ${text}`);
+    const text = (await res.text().catch(() => "")).slice(0, 200);
+    throw new Error(`[eBay] OAuth failed (${res.status}): ${text}`);
   }
 
   const data = (await res.json()) as {
@@ -47,6 +56,7 @@ async function getAppToken(): Promise<string> {
   };
 
   cachedToken = {
+    clientId,
     token: data.access_token,
     // Refresh 5 min early to avoid edge cases
     expiresAt: Date.now() + (data.expires_in - 300) * 1000,
@@ -95,23 +105,33 @@ function getAspect(aspects: EbayAspect[], ...names: string[]): string {
   return "";
 }
 
-export async function scrapeEbayMotors(): Promise<RawListing[]> {
-  const clientId = process.env.EBAY_CLIENT_ID;
-  const clientSecret = process.env.EBAY_CLIENT_SECRET;
-  if (!clientId || !clientSecret) {
-    console.error("[eBay] No API credentials found (EBAY_CLIENT_ID / EBAY_CLIENT_SECRET)");
-    return [];
+/**
+ * Search eBay Motors, then fetch each item's details for the VIN.
+ *
+ * - Missing credentials or an OAuth failure throws.
+ * - A search-page error stops the search; the items already found still get
+ *   their details fetched and streamed, then the run throws.
+ * - Each detail batch is streamed through onPartialResults. Failed detail
+ *   requests are counted, and the run throws after the last batch if any
+ *   failed, so the log says error instead of a quiet success.
+ */
+export async function scrapeEbayMotors(
+  onProgress?: (msg: string) => void,
+  onPartialResults?: (batch: RawListing[]) => void,
+  deps: Partial<EbayDeps> = {},
+): Promise<RawListing[]> {
+  const d = { ...realDeps(), ...deps };
+  const log = (msg: string) => {
+    console.log(msg);
+    onProgress?.(msg);
+  };
+  if (!d.clientId || !d.clientSecret) {
+    throw new Error("[eBay] EBAY_CLIENT_ID and EBAY_CLIENT_SECRET must be set");
   }
 
-  console.log("[eBay] Starting Browse API fetch...");
+  log("[eBay] Starting Browse API fetch...");
 
-  let token: string;
-  try {
-    token = await getAppToken();
-  } catch (err) {
-    console.error("[eBay] OAuth error:", err);
-    return [];
-  }
+  const token = await getAppToken(d);
 
   const headers = {
     Authorization: `Bearer ${token}`,
@@ -124,6 +144,7 @@ export async function scrapeEbayMotors(): Promise<RawListing[]> {
   let offset = 0;
   const limit = 200;
   const maxPages = 10;
+  let searchError: string | null = null;
 
   for (let pg = 0; pg < maxPages; pg++) {
     const params = new URLSearchParams({
@@ -136,12 +157,15 @@ export async function scrapeEbayMotors(): Promise<RawListing[]> {
       offset: String(offset),
     });
 
-    const url = `${SEARCH_URL}?${params}`;
-    const res = await fetch(url, { headers });
+    const res = await d.fetch(`${SEARCH_URL}?${params}`, {
+      headers,
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
 
     if (!res.ok) {
-      const text = await res.text();
-      console.error(`[eBay] Search API error ${res.status}: ${text}`);
+      const text = (await res.text().catch(() => "")).slice(0, 200);
+      searchError = `Search API error ${res.status} on page ${pg + 1}: ${text}`;
+      log(`[eBay] ${searchError}`);
       break;
     }
 
@@ -152,24 +176,26 @@ export async function scrapeEbayMotors(): Promise<RawListing[]> {
     }
 
     searchItems.push(...data.itemSummaries);
-    console.log(
+    log(
       `[eBay] Search page ${pg + 1}: ${data.itemSummaries.length} items (total: ${searchItems.length}/${data.total})`
     );
 
     if (!data.next || searchItems.length >= data.total) break;
     offset += limit;
-    await delay(200);
+    await d.sleep(200);
   }
 
   if (searchItems.length === 0) {
-    console.log("[eBay] 0 search results");
+    if (searchError) throw new Error(`[eBay] ${searchError}`);
+    log("[eBay] 0 search results");
     return [];
   }
 
   // Fetch item details for VIN, colors, mileage (batch with concurrency limit)
-  console.log(`[eBay] Fetching details for ${searchItems.length} items...`);
+  log(`[eBay] Fetching details for ${searchItems.length} items...`);
   const results: RawListing[] = [];
   const batchSize = 10;
+  let detailFailures = 0;
 
   for (let i = 0; i < searchItems.length; i += batchSize) {
     const batch = searchItems.slice(i, i + batchSize);
@@ -177,17 +203,25 @@ export async function scrapeEbayMotors(): Promise<RawListing[]> {
     const details = await Promise.all(
       batch.map(async (item) => {
         try {
-          const res = await fetch(`${ITEM_URL}/${item.itemId}`, { headers });
-          if (!res.ok) return { item, aspects: [] as EbayAspect[] };
+          const res = await d.fetch(`${ITEM_URL}/${item.itemId}`, {
+            headers,
+            signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+          });
+          if (!res.ok) return { item, aspects: [] as EbayAspect[], failed: true };
           const detail = (await res.json()) as EbayItemDetail;
-          return { item, aspects: detail.localizedAspects ?? [] };
+          return { item, aspects: detail.localizedAspects ?? [], failed: false };
         } catch {
-          return { item, aspects: [] as EbayAspect[] };
+          return { item, aspects: [] as EbayAspect[], failed: true };
         }
       })
     );
 
-    for (const { item, aspects } of details) {
+    const pageResults: RawListing[] = [];
+    for (const { item, aspects, failed } of details) {
+      if (failed) {
+        detailFailures++;
+        continue;
+      }
       const vin = getAspect(aspects, "VIN").toUpperCase();
       if (!vin || vin.length !== 17) continue;
 
@@ -205,7 +239,7 @@ export async function scrapeEbayMotors(): Promise<RawListing[]> {
           ? `${loc.city}, ${loc.stateOrProvince}`
           : loc?.city || "";
 
-      results.push({
+      pageResults.push({
         vin,
         source: "ebay",
         url: item.itemWebUrl ?? "",
@@ -222,19 +256,30 @@ export async function scrapeEbayMotors(): Promise<RawListing[]> {
         listedDate: item.itemCreationDate ?? null,
       });
     }
+    results.push(...pageResults);
+    if (pageResults.length > 0) onPartialResults?.(pageResults);
 
     const progress = Math.min(i + batchSize, searchItems.length);
     if (progress % 50 === 0 || progress === searchItems.length) {
-      console.log(
+      log(
         `[eBay] Details: ${progress}/${searchItems.length} fetched, ${results.length} with VINs`
       );
     }
 
     if (i + batchSize < searchItems.length) {
-      await delay(100);
+      await d.sleep(100);
     }
   }
 
-  console.log(`[eBay] Done — ${results.length} listings with VINs`);
+  if (searchError) {
+    throw new Error(`[eBay] ${searchError} (kept ${results.length} listings from earlier pages)`);
+  }
+  if (detailFailures > 0) {
+    throw new Error(
+      `[eBay] ${detailFailures} of ${searchItems.length} detail requests failed (kept ${results.length} listings)`,
+    );
+  }
+
+  log(`[eBay] Done — ${results.length} listings with VINs`);
   return results;
 }
