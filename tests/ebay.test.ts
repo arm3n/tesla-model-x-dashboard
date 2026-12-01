@@ -105,6 +105,7 @@ describe("scrapeEbayMotors", () => {
     ["bad JSON", () => new Response("<html>oops</html>", { status: 200 }), /Search request failed on page 2/],
     ["a null body", () => json(null), /page 2 returned a non-object body/],
     ["an array body", () => json([]), /page 2 returned a non-object body/],
+    ["non-list itemSummaries", () => json({ total: 400, itemSummaries: "bad" }), /page 2 returned itemSummaries that is not a list/],
   ])("%s on search page 2 keeps page 1's cars, then throws", async (_name, page2, re) => {
     const api = fakeApi(400, 200, { onSearch: (p) => (p === 2 ? (page2 as () => Response)() : null) });
     const streamed: string[] = [];
@@ -113,6 +114,27 @@ describe("scrapeEbayMotors", () => {
     expect(err).not.toBeInstanceOf(ScraperIncompleteError);
     expect(String(err)).toMatch(re as RegExp);
     expect(streamed.length).toBe(200);
+  });
+
+  test.each([
+    ["a null body", () => json(null)],
+    ["an array body", () => json([])],
+    ["a number body", () => json(5)],
+    ["a string body", () => json("oops")],
+    ["non-list localizedAspects", () => json({ localizedAspects: "bad" })],
+  ])("%s from a detail request counts as a failed detail, not a VIN-less car", async (_name, body) => {
+    const api = fakeApi(2, 200, { onDetail: (i) => (i === 1 ? (body as () => Response)() : null) });
+    const streamed: string[] = [];
+    const err = await scrapeEbayMotors(undefined, (b) => streamed.push(...b.map((x) => x.vin)), api.deps).catch((e) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(String(err)).toContain("1 of 2 detail requests failed");
+    expect(streamed).toEqual([vinAt(0)]);
+  });
+
+  test("control: a detail object without aspects is a VIN-less car, not a failure", async () => {
+    const api = fakeApi(2, 200, { onDetail: (i) => (i === 1 ? json({}) : null) });
+    const r = await scrapeEbayMotors(undefined, undefined, api.deps);
+    expect(r.map((x) => x.vin)).toEqual([vinAt(0)]);
   });
 
   test("the 10-page cap with more items left throws ScraperIncompleteError after streaming", async () => {
@@ -193,6 +215,21 @@ describe("eBay through refresh()", () => {
     await refresh(undefined, undefined, undefined, { scrapers: [shortDef] });
     expect(count()).toBe(200);
     expect(status().status).toBe("timeout");
+  });
+
+  test("a null detail body through refresh(): the good car is saved and the log says error", async () => {
+    const api = fakeApi(2, 200, { onDetail: (i) => (i === 1 ? json(null) : null) });
+    await refresh(undefined, undefined, undefined, { scrapers: [def(api.deps)] });
+    expect(count()).toBe(1);
+    expect(status().status).toBe("error");
+    expect(status().errorMessage).toContain("1 of 2 detail requests failed");
+  });
+
+  test("bad JSON on search page 2 through refresh(): page-1 cars are saved and the log says error", async () => {
+    const api = fakeApi(400, 200, { onSearch: (p) => (p === 2 ? new Response("<html>oops</html>", { status: 200 }) : null) });
+    await refresh(undefined, undefined, undefined, { scrapers: [def(api.deps)] });
+    expect(count()).toBe(200);
+    expect(status().status).toBe("error");
   });
 
   test("the page cap through refresh(): streamed cars are saved and the log says incomplete", async () => {

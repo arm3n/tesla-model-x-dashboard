@@ -169,8 +169,17 @@ export async function scrapeEbayMotors(
               signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
             });
             if (!res.ok) return { item, aspects: [] as EbayAspect[], failed: true };
-            const detail = (await res.json()) as EbayItemDetail;
-            return { item, aspects: detail?.localizedAspects ?? [], failed: false };
+            const body = (await res.json()) as unknown;
+            // A body that is not an object, or aspects that are not a list,
+            // is a failed detail request, not a car without a VIN.
+            if (!body || typeof body !== "object" || Array.isArray(body)) {
+              return { item, aspects: [] as EbayAspect[], failed: true };
+            }
+            const aspects = (body as EbayItemDetail).localizedAspects;
+            if (aspects !== undefined && !Array.isArray(aspects)) {
+              return { item, aspects: [] as EbayAspect[], failed: true };
+            }
+            return { item, aspects: aspects ?? [], failed: false };
           } catch {
             return { item, aspects: [] as EbayAspect[], failed: true };
           }
