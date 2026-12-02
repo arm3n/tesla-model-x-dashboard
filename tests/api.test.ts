@@ -295,7 +295,7 @@ describe("listings and sources", () => {
     const none = await (await handler({ scrapers: [scrapers[2]!] })(req("GET", "/api/sources"))).json() as any;
     expect(none.disabled).toEqual({});
     const real = await (await handler()(req("GET", "/api/sources"))).json() as any;
-    expect(real.disabled).toEqual({});
+    expect(real.disabled).toEqual({ cargurus: "Blocked by a DataDome captcha (search page 403 in a nodriver browser; scraper request 406; checked 2026-12-02)" });
   });
 
   test("the re-check done message reports skipped (source disabled) apart from not found (unchecked)", async () => {

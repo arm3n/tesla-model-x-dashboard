@@ -235,8 +235,10 @@ describe("re-check rows and the enrichment cache", () => {
 
 // ---------------------------------------------------------------------------
 describe("the scraper table", () => {
-  test("matches the 4h Step 1 decision: no source is disabled (probes of 2026-12-02)", () => {
-    expect(SCRAPERS.filter(s => disabledReason(s) !== null).map(s => [s.key, disabledReason(s)])).toEqual([]);
+  test("only CarGurus is disabled, with the probe reason (scraper repair plan v6, 2026-12-02)", () => {
+    expect(SCRAPERS.filter(s => disabledReason(s) !== null).map(s => [s.key, disabledReason(s)])).toEqual([
+      ["carGurus", "Blocked by a DataDome captcha (search page 403 in a nodriver browser; scraper request 406; checked 2026-12-02)"],
+    ]);
   });
   test("every scraper key has an API name", () => {
     for (const s of SCRAPERS) expect(SOURCE_NAME_MAP[s.key]).toBeTruthy();

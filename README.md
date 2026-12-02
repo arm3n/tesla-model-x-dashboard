@@ -4,7 +4,7 @@ A local dashboard that collects used Tesla Model X Plaid listings from 9 sources
 
 ![Dashboard](docs/screenshot-dashboard.png)
 
-*The screenshot is from an earlier version; some stats and buttons differ.*
+*The screenshot is from an earlier version; columns, filters, stats and buttons differ.*
 
 ## Features
 
@@ -21,9 +21,9 @@ Pulls listings from **9 sources** and deduplicates them by VIN. Every source sea
 | Edmunds | nodriver (undetected Chrome) | Page state (`__PRELOADED_STATE__` or `window.EDM.preloadedState`), with title and accident history; also re-checks single listings |
 | eBay Motors | eBay Browse API (`EBAY_CLIENT_ID`, `EBAY_CLIENT_SECRET`) | Auction and fixed-price listings |
 | Cars.com | nodriver (undetected Chrome) | Search cards (VIN from the card's data), with detail pages only for cards without a VIN |
-| CarGurus | fetch of a JSON search endpoint | Price, mileage, colors, dealer |
+| CarGurus | **disabled**: blocked by a DataDome captcha (checked 2026-12-02) | None while disabled |
 
-Sites change and block scrapers. Each refresh logs every source's row count and status in the **Scraper Logs** panel. Some failures are only printed to the server console: CarGurus and Autotrader, for example, log an HTTP error there and record the run as empty, so an empty run may be a block.
+Sites change and block scrapers. Each refresh logs every source's row count and status in the **Scraper Logs** panel. Some failures are only printed to the server console: Autotrader, for example, logs an HTTP error there and records the run as empty, so an empty run may be a block. A disabled source is skipped and logged as **disabled** with its reason.
 
 ### VIN-Based Intelligence
 
@@ -34,7 +34,7 @@ Sites change and block scrapers. Each refresh logs every source's row count and 
   - 2023, serial 370,000-384,999 = **Uncertain** (flagged for manual verification)
 - **Seat count** decoded from VIN position 6 (5/6/7 seat)
 - **Trim** decoded from VIN position 8 (Long Range vs Plaid)
-- **Tesla option codes** parsed when available: they can confirm or rule out HW4, and fill in interior color and seat count when the VIN or listing does not give them
+- **Tesla option codes** parsed when available: they can confirm HW4, or rule it out when the VIN does not confirm it, and fill in exterior color, interior color and seat count when the listing does not give them
 
 ### Plaid Only
 
@@ -65,7 +65,7 @@ Toggle **Show all listings** to see every active listing in the database, includ
 - **Edit** a listing's fields or its link; your edits survive refreshes and can be reset
 - **Thumbnail images** from listing photos
 - **Direct links** to each source's listing page, plus a dealer-site link when enrichment found one
-- **Re-scrape** and **Re-enrich** for selected rows: re-check listings at their source (a listing Edmunds no longer finds gets a **SOLD?** badge), or search dealer sites again
+- **Re-scrape** and **Re-enrich** for selected rows: re-check listings at their source (a listing Edmunds no longer finds gets a **SOLD?** badge; Edmunds checks each listing page, while other sources run their full search and keep only the selected VINs), or search dealer sites again
 - **Summary bar**: listing count, average price, price range, HW4 confirmed count, favorites count, how many listings are hidden as not seen in 14 days, and per-source chips (e.g., `edmunds 220/1183` = 220 scraped in the last run, 1183 in the database credited to Edmunds)
 - **Live refresh progress** per source, and a **Scraper Logs** panel with the history of each run
 
@@ -185,7 +185,7 @@ src/
     edmunds.ts           Edmunds (nodriver subprocess, page state; per-listing re-check)
     ebay-motors.ts       eBay Motors (Browse API)
     cars-com.ts          Cars.com (nodriver subprocess)
-    cargurus.ts          CarGurus (fetch of a JSON search endpoint)
+    cargurus.ts          CarGurus (fetch of a JSON search endpoint; disabled)
     enrich.ts            Optional enrichment via Brave Search
     run-in-node.ts       Runs a scraper in a Node.js subprocess (used by TrueCar)
     stealth-browser.ts   Playwright stealth launcher (not used)

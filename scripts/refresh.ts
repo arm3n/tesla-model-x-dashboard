@@ -77,7 +77,11 @@ export const SCRAPERS: ScraperDef[] = [
   { name: "Edmunds", key: "edmunds", fn: scrapeEdmunds, timeout: 180_000 },
   { name: "eBay Motors", key: "ebay", fn: scrapeEbayMotors, timeout: 30_000 },
   { name: "Cars.com", key: "carsCom", fn: scrapeCarsCom, timeout: 325_000 },
-  { name: "CarGurus", key: "carGurus", fn: scrapeCarGurus, timeout: 30_000 },
+  {
+    name: "CarGurus", key: "carGurus", fn: scrapeCarGurus, timeout: 30_000,
+    enabled: false,
+    disabledReason: "Blocked by a DataDome captcha (search page 403 in a nodriver browser; scraper request 406; checked 2026-12-02)",
+  },
 ];
 
 /** Map from source key/name to the scraper key used in SCRAPERS */
