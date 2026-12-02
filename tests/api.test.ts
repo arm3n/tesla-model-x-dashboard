@@ -282,6 +282,37 @@ describe("listings and sources", () => {
     expect(body.rawBySrc.truecar).toBe(7);
     expect(body.rawBySrc.tesla).toBe(0);
   });
+
+  test("/api/sources lists disabled sources by API name with their reason", async () => {
+    const fn = async () => [] as RawListing[];
+    const scrapers: ScraperDef[] = [
+      { name: "Stub CG", key: "carGurus", timeout: 1, fn, enabled: false, disabledReason: "Blocked by test" },
+      { name: "Stub AT", key: "autotrader", timeout: 1, fn, enabled: false },
+      { name: "Stub Tesla", key: "tesla", timeout: 1, fn },
+    ];
+    const body = await (await handler({ scrapers })(req("GET", "/api/sources"))).json() as any;
+    expect(body.disabled).toEqual({ cargurus: "Blocked by test", autotrader: "Disabled" });
+    const none = await (await handler({ scrapers: [scrapers[2]!] })(req("GET", "/api/sources"))).json() as any;
+    expect(none.disabled).toEqual({});
+    const real = await (await handler()(req("GET", "/api/sources"))).json() as any;
+    expect(real.disabled).toEqual({});
+  });
+
+  test("the re-check done message reports skipped (source disabled) apart from not found (unchecked)", async () => {
+    const A = "7SAXCBE60RF000011", B = "7SAXCBE60RF000012", C = "7SAXCBE60RF000013";
+    const h = handler({
+      refreshVins: async () => ({
+        updated: 1,
+        outcomes: new Map([[A, "unchecked"], [B, "unchecked"], [C, "found"]] as const),
+        disabledVins: [A],
+      }),
+    });
+    await h(req("POST", "/api/refresh", { vins: [{ vin: A, source: "cargurus" }, { vin: B, source: "tesla" }, { vin: C, source: "tesla" }] }));
+    await waitIdle(h);
+    const p = await (await h(req("GET", "/api/refresh/progress"))).json() as any;
+    const done = p.entries.find((e: any) => e.type === "done")!.msg;
+    expect(done).toBe("Done! Re-scraped 1 listing(s) — 1 skipped (source disabled) — 1 not found (unchecked)");
+  });
 });
 
 // ---------------------------------------------------------------------------

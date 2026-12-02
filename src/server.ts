@@ -1,7 +1,7 @@
 import { resolve, sep } from "path";
 import { getFilteredListings, getAllListings, excludeVin, unexcludeVin, getExcludedVins, setHw4Override, setUrlOverride, removeUrlOverride, getUrlOverrides, favoriteVin, unfavoriteVin, getFavorites, getScraperLogs, insertScraperLog, updateListingFields, removeListingOverrides, getListingOverrides, purgeNonPlaid, getLatestRefreshLogBySource, getStaleCount } from "./db.ts";
-import { refresh, refreshVins } from "../scripts/refresh.ts";
-import type { ScraperStatus } from "../scripts/refresh.ts";
+import { refresh, refreshVins, SCRAPERS, SOURCE_NAME_MAP, disabledReason } from "../scripts/refresh.ts";
+import type { ScraperStatus, ScraperDef, RecheckOutcome } from "../scripts/refresh.ts";
 import { runEnrichment, runEnrichmentForVins } from "./scraper/enrich.ts";
 
 const PUBLIC_DIR = resolve(import.meta.dir, "../public");
@@ -18,7 +18,12 @@ export interface EnrichOutcome {
 /** Work runners the handler calls. Required: tests inject stubs, `import.meta.main` passes the real ones. */
 export interface FetchHandlerDeps {
   refresh: typeof refresh;
-  refreshVins: typeof refreshVins;
+  /** `disabledVins` is optional here so existing stubs stay valid. */
+  refreshVins: (...args: Parameters<typeof refreshVins>) => Promise<{
+    updated: number; outcomes: Map<string, RecheckOutcome>; disabledVins?: string[];
+  }>;
+  /** Scraper table `/api/sources` reads the disabled sources from. Defaults to SCRAPERS. */
+  scrapers?: ScraperDef[];
   runEnrichment: (onProgress?: (msg: string) => void) => Promise<EnrichOutcome>;
   runEnrichmentForVins: (vins: string[], onProgress?: (msg: string) => void) => Promise<EnrichOutcome>;
 }
@@ -385,7 +390,14 @@ export function createFetchHandler(deps: FetchHandlerDeps): (req: Request) => Pr
       for (const l of all) allBySrc[l.source] = (allBySrc[l.source] || 0) + 1;
       for (const l of filtered) filtBySrc[l.source] = (filtBySrc[l.source] || 0) + 1;
 
-      return Response.json({ total: all.length, filtered: filtered.length, allBySrc, filtBySrc, rawBySrc, sources: ALL_SOURCES });
+      // Disabled sources by API name, with the reason shown in the dashboard
+      const disabled: Record<string, string> = {};
+      for (const s of deps.scrapers ?? SCRAPERS) {
+        const reason = disabledReason(s);
+        if (reason !== null) disabled[SOURCE_NAME_MAP[s.key] ?? s.key] = reason;
+      }
+
+      return Response.json({ total: all.length, filtered: filtered.length, allBySrc, filtBySrc, rawBySrc, sources: ALL_SOURCES, disabled });
     }
 
     // Edit listing fields
@@ -499,9 +511,16 @@ export function createFetchHandler(deps: FetchHandlerDeps): (req: Request) => Pr
         deps.refreshVins(vins, (msg) => logProgress(msg), updateScraperStatus)
           .then((result) => {
             let msg = `Done! Re-scraped ${result.updated} listing(s)`;
-            const counts = { not_found: 0, unchecked: 0 };
-            for (const o of result.outcomes.values()) if (o !== "found") counts[o]++;
+            // Unchecked VINs whose only source is disabled are reported apart from the rest
+            const skipped = new Set(result.disabledVins ?? []);
+            const counts = { not_found: 0, unchecked: 0, skipped: 0 };
+            for (const [vin, o] of result.outcomes) {
+              if (o === "found") continue;
+              if (o === "unchecked" && skipped.has(vin)) counts.skipped++;
+              else counts[o]++;
+            }
             if (counts.not_found > 0) msg += ` — ${counts.not_found} with no Edmunds results (noted)`;
+            if (counts.skipped > 0) msg += ` — ${counts.skipped} skipped (source disabled)`;
             if (counts.unchecked > 0) msg += ` — ${counts.unchecked} not found (unchecked)`;
             logProgress(msg, "done");
           })

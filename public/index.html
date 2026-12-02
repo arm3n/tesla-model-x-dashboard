@@ -224,6 +224,8 @@
     .source-chip.has-data { background: #1a3a1a; color: #3fb950; }
     .source-chip.has-data .src-count { color: #aff5b4; }
     .source-chip.zero { opacity: 0.5; }
+    .source-chip.disabled { background: #21262d; color: #6e7681; }
+    .source-chip.disabled .src-count { color: #6e7681; text-decoration: line-through; }
 
     .badge-clickable {
       cursor: pointer;
@@ -393,6 +395,7 @@
     .log-row .log-num { color: #c9d1d9; text-align: right; }
     .log-row .log-dur { color: #8b949e; text-align: right; }
     .log-row .log-error-msg { color: #f85149; font-size: 10px; word-break: break-all; }
+    .log-row .log-disabled-msg { color: #6e7681; font-size: 10px; word-break: break-all; }
 
     .excluded-panel {
       display: none;
@@ -481,6 +484,9 @@
     .source-checkbox input { accent-color: #238636; cursor: pointer; }
     .source-checkbox .src-label { font-size: 13px; color: #c9d1d9; flex: 1; }
     .source-checkbox .src-info { font-size: 11px; color: #8b949e; }
+    .source-checkbox.disabled { opacity: 0.5; cursor: not-allowed; min-width: 0; }
+    .source-checkbox.disabled input { cursor: not-allowed; }
+    .source-checkbox.disabled .src-info { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
     .thumb {
       width: 80px;
@@ -1201,6 +1207,7 @@
           done: '<span style="color:#3fb950">&#10003;</span>',
           timeout: '<span style="color:#d29922">&#9888;</span>',
           incomplete: '<span style="color:#d29922" title="Incomplete">&#9888;</span>',
+          disabled: '<span style="color:#6e7681" title="Disabled">&#8212;</span>',
           error: '<span style="color:#f85149">&#10007;</span>',
         };
         const icon = icons[s.status] || icons.pending;
@@ -1338,6 +1345,9 @@
 
     const ALL_SOURCES = ["marketcheck", "auto.dev", "autotrader", "tesla", "truecar", "edmunds", "ebay", "cars.com", "cargurus"];
     let lastSourceCounts = {};
+    // Disabled sources (API name -> reason) from the last OK /api/sources response
+    let disabledSources = {};
+    const isDisabledSource = (s) => Object.hasOwn(disabledSources, s);
 
     function doRefresh() {
       openRefreshModal();
@@ -1346,12 +1356,23 @@
     async function openRefreshModal() {
       try {
         const res = await fetch('/api/sources');
-        const d = await res.json();
-        lastSourceCounts = d.allBySrc || {};
-      } catch { /* use empty */ }
+        if (res.ok) {
+          const d = await res.json();
+          lastSourceCounts = d.allBySrc || {};
+          if (d.disabled && typeof d.disabled === 'object') disabledSources = d.disabled;
+        }
+      } catch { /* keep the last counts and disabled map */ }
 
       const container = document.getElementById('sourceCheckboxes');
       container.innerHTML = ALL_SOURCES.map(s => {
+        if (isDisabledSource(s)) {
+          const reason = `Disabled: ${disabledSources[s]}`;
+          return `<label class="source-checkbox disabled" title="${escapeHtml(reason)}">
+          <input type="checkbox" value="${escapeHtml(s)}" disabled>
+          <span class="src-label">${escapeHtml(s)}</span>
+          <span class="src-info">${escapeHtml(reason)}</span>
+        </label>`;
+        }
         const count = lastSourceCounts[s] || 0;
         const info = count > 0 ? `${count} last run` : 'no data';
         return `<label class="source-checkbox checked">
@@ -1369,19 +1390,21 @@
     }
 
     function toggleAllSources(checked) {
-      document.querySelectorAll('#sourceCheckboxes .source-checkbox').forEach(label => {
+      document.querySelectorAll('#sourceCheckboxes .source-checkbox:not(.disabled)').forEach(label => {
         label.querySelector('input').checked = checked;
         label.classList.toggle('checked', checked);
       });
     }
 
     async function confirmRefresh() {
-      const checkboxes = document.querySelectorAll('#sourceCheckboxes input:checked');
-      const sources = Array.from(checkboxes).map(cb => cb.value);
+      const checkboxes = document.querySelectorAll('#sourceCheckboxes input:checked:not(:disabled)');
+      const sources = Array.from(checkboxes).map(cb => cb.value).filter(s => !isDisabledSource(s));
       closeRefreshModal();
 
       if (sources.length === 0) return;
-      const body = sources.length === ALL_SOURCES.length ? {} : { sources };
+      // {} (full refresh) when every enabled source is checked; the server skips disabled ones
+      const enabledCount = ALL_SOURCES.filter(s => !isDisabledSource(s)).length;
+      const body = sources.length === enabledCount ? {} : { sources };
       await runJob({ url: '/api/refresh', body, opType: 'Refresh', busyText: 'Refreshing...' });
     }
 
@@ -1764,13 +1787,18 @@
     async function loadSources() {
       try {
         const res = await fetch('/api/sources');
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const d = await res.json();
+        if (d.disabled && typeof d.disabled === 'object') disabledSources = d.disabled;
         const el = document.getElementById('statSources');
         el.innerHTML = d.sources.map(s => {
           const raw = d.rawBySrc?.[s] || 0;
           const owned = d.allBySrc[s] || 0;
-          const cls = raw > 0 ? 'source-chip has-data' : 'source-chip zero';
           const count = `${raw}${owned > 0 ? '/' + owned : ''}`;
+          if (isDisabledSource(s)) {
+            return `<span class="source-chip disabled" title="${escapeHtml(`${s}: disabled: ${disabledSources[s]}`)}">${escapeHtml(s)} <span class="src-count">${escapeHtml(count)}</span></span>`;
+          }
+          const cls = raw > 0 ? 'source-chip has-data' : 'source-chip zero';
           return `<span class="${cls}" title="${escapeHtml(`${s}: ${raw} scraped, ${owned} primary in DB`)}">${escapeHtml(s)} <span class="src-count">${escapeHtml(count)}</span></span>`;
         }).join('');
       } catch (err) {
@@ -1906,6 +1934,8 @@
                 return `<div style="color:#8b949e;font-size:11px;padding:1px 0;margin-left:8px">${escaped}</div>`;
               }).join('');
               detailHtml = vinDetails;
+            } else if (e.errorMessage && e.status === 'disabled') {
+              detailHtml = `<span class="log-disabled-msg">${escHtml(e.errorMessage.slice(0, 200))}</span>`;
             } else if (e.errorMessage) {
               detailHtml = `<span class="log-error-msg">${escHtml(e.errorMessage.slice(0, 200))}</span>`;
             }

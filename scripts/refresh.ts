@@ -24,7 +24,7 @@ export type ProgressCallback = (msg: string) => void;
 export type ScraperStatusCallback = (name: string, status: ScraperStatus) => void;
 
 export interface ScraperStatus {
-  status: "pending" | "running" | "done" | "timeout" | "error" | "incomplete";
+  status: "pending" | "running" | "done" | "timeout" | "error" | "incomplete" | "disabled";
   count: number;
   startedAt: number;
   finishedAt?: number;
@@ -50,7 +50,23 @@ export interface ScraperDef {
   key: keyof Omit<RefreshStats, "total" | "filtered">;
   fn: (onProgress?: ProgressCallback, onPartialResults?: (batch: RawListing[]) => void) => Promise<RawListing[]>;
   timeout: number; // ms — per-scraper timeout ceiling
+  /** false turns the source off: it is never run and is logged "disabled". Absent means enabled. */
+  enabled?: boolean;
+  /** Why the source is off, shown in the dashboard and stored in its log rows. */
+  disabledReason?: string;
 }
+
+/** The reason a scraper is disabled ("Disabled" if none is given), or null when it is enabled. */
+export function disabledReason(s: ScraperDef): string | null {
+  return s.enabled === false ? s.disabledReason || "Disabled" : null;
+}
+
+/** Scraper key → API/UI source name (the names `/api/sources` and the dashboard use). */
+export const SOURCE_NAME_MAP: Record<string, string> = {
+  tesla: "tesla", marketcheck: "marketcheck", autoDev: "auto.dev",
+  autotrader: "autotrader", truecar: "truecar", edmunds: "edmunds",
+  ebay: "ebay", carsCom: "cars.com", carGurus: "cargurus",
+};
 
 export const SCRAPERS: ScraperDef[] = [
   { name: "Tesla Inventory", key: "tesla", fn: scrapeTesla, timeout: 180_000 },
@@ -80,7 +96,7 @@ const SOURCE_KEY_MAP: Record<string, string> = {
 };
 
 /** Outcome of one scraper run, used for logs and display only. */
-export type ScraperOutcome = "success" | "empty" | "error" | "timeout" | "incomplete";
+export type ScraperOutcome = "success" | "empty" | "error" | "timeout" | "incomplete" | "disabled";
 
 /**
  * Run one scraper with a timeout. Each scraper pushes results into a shared
@@ -165,17 +181,30 @@ export async function refresh(
   const start = Date.now();
   const allScrapers = options.scrapers ?? SCRAPERS;
 
-  // Filter scrapers if specific sources requested
-  let activescrapers = allScrapers;
+  // Filter scrapers if specific sources requested, then set the disabled ones aside
+  let selected = allScrapers;
   if (onlySources && onlySources.length > 0) {
     const allowedKeys = new Set(
       onlySources.map((s) => SOURCE_KEY_MAP[s.toLowerCase()] ?? s.toLowerCase())
     );
-    activescrapers = allScrapers.filter((s) => allowedKeys.has(s.key));
-    log(`Running ${activescrapers.length} of ${allScrapers.length} scrapers: ${activescrapers.map(s => s.name).join(", ")}`);
+    selected = allScrapers.filter((s) => allowedKeys.has(s.key));
+  }
+  const activescrapers = selected.filter((s) => disabledReason(s) === null);
+  const disabledSelected = selected.filter((s) => disabledReason(s) !== null);
+  if (onlySources && onlySources.length > 0) {
+    const enabledCount = allScrapers.filter((s) => disabledReason(s) === null).length;
+    const names = activescrapers.map(s => s.name).join(", ");
+    log(`Running ${activescrapers.length} of ${enabledCount} scrapers${names ? `: ${names}` : ""}`);
   }
 
   const refreshId = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+  // A disabled source is never run: one log line, one "disabled" status and (below) one log row
+  for (const s of disabledSelected) {
+    const reason = disabledReason(s)!;
+    log(`[${s.name}] Disabled: ${reason}. Skipped.`);
+    onScraperStatus?.(s.name, { status: "disabled", count: 0, startedAt: Date.now(), message: reason });
+  }
 
   // Initialize scraper status
   for (const s of activescrapers) {
@@ -254,6 +283,9 @@ export async function refresh(
       rawByScraper.push({ scraper, raw: [], durationMs, status: "error", error: errMsg });
     }
   }
+  for (const scraper of disabledSelected) {
+    rawByScraper.push({ scraper, raw: [], durationMs: 0, status: "disabled", error: disabledReason(scraper)! });
+  }
 
   log(`Normalizing ${allRaw.length} raw listings...`);
 
@@ -287,11 +319,6 @@ export async function refresh(
   log(`${stats.filtered} listings match the dashboard filter`);
 
   // Per-source dedup count: VINs whose winning record came from that source
-  const SOURCE_NAME_MAP: Record<string, string> = {
-    tesla: "tesla", marketcheck: "marketcheck", autoDev: "auto.dev",
-    autotrader: "autotrader", truecar: "truecar", edmunds: "edmunds",
-    ebay: "ebay", carsCom: "cars.com", carGurus: "cargurus",
-  };
   const dedupBySource: Record<string, number> = {};
   for (const l of plaidOnly) dedupBySource[l.source] = (dedupBySource[l.source] || 0) + 1;
 
@@ -308,7 +335,7 @@ export async function refresh(
       source: entry.scraper.name,
       status: entry.status,
       rawCount: entry.raw.length,
-      dedupedCount: dedupBySource[sourceName] || 0,
+      dedupedCount: entry.status === "disabled" ? 0 : dedupBySource[sourceName] || 0,
       filteredCount,
       errorMessage: entry.error ?? null,
       durationMs: entry.durationMs,
@@ -355,7 +382,7 @@ export async function refreshVins(
   onProgress?: ProgressCallback,
   onScraperStatus?: ScraperStatusCallback,
   options: RefreshVinsOptions = {},
-): Promise<{ updated: number; outcomes: Map<string, RecheckOutcome> }> {
+): Promise<{ updated: number; outcomes: Map<string, RecheckOutcome>; disabledVins: string[] }> {
   const log = (msg: string) => {
     console.log(msg);
     onProgress?.(msg);
@@ -376,9 +403,14 @@ export async function refreshVins(
   const edmundsNotFound = new Set<string>();
   const logEntries: { scraper: string; sourceKey: string; requested: string[]; raw: RawListing[]; status: ScraperOutcome; durationMs: number; error?: string }[] = [];
 
-  // Initialize scraper statuses
+  // VINs asked of a disabled source, and of any source that is not disabled
+  const disabledRequested = new Set<string>();
+  const enabledRequested = new Set<string>();
+
+  // Initialize scraper statuses (a disabled source gets only its "disabled" status)
   for (const [sourceKey] of bySource) {
     const scraper = allScrapers.find((s) => s.key === sourceKey);
+    if (scraper && disabledReason(scraper) !== null) continue;
     const name = scraper?.name ?? sourceKey;
     onScraperStatus?.(name, { status: "pending", count: 0, startedAt: Date.now() });
   }
@@ -388,6 +420,17 @@ export async function refreshVins(
     const name = scraper?.name ?? sourceKey;
     const requested = sourceVins.map((v) => v.vin);
     const startMs = Date.now();
+
+    // A disabled source is checked first, before any run and before the Edmunds branch
+    const reason = scraper ? disabledReason(scraper) : null;
+    if (reason !== null) {
+      log(`[${name}] Disabled: ${reason}. Skipped ${requested.length} VIN(s).`);
+      onScraperStatus?.(name, { status: "disabled", count: 0, startedAt: startMs, message: reason });
+      logEntries.push({ scraper: name, sourceKey, requested, raw: [], status: "disabled", durationMs: 0, error: reason });
+      for (const v of requested) disabledRequested.add(v.toUpperCase());
+      continue;
+    }
+    for (const v of requested) enabledRequested.add(v.toUpperCase());
     onScraperStatus?.(name, { status: "running", count: 0, startedAt: startMs });
 
     if (sourceKey === "edmunds") {
@@ -472,9 +515,16 @@ export async function refreshVins(
     const key = v.vin.toUpperCase();
     outcomes.set(v.vin, foundVins.has(key) ? "found" : edmundsNotFound.has(key) ? "not_found" : "unchecked");
   }
+  // Unchecked only because the one source asked about it is disabled
+  const isSkipped = (vin: string) => {
+    const key = vin.toUpperCase();
+    return outcomes.get(vin) === "unchecked" && disabledRequested.has(key) && !enabledRequested.has(key);
+  };
+  const disabledVins = [...new Set([...outcomes.keys()].filter(isSkipped))];
   for (const [vin, outcome] of outcomes) {
     const label = outcome === "found" ? "found"
       : outcome === "not_found" ? "no Edmunds results (re-check note added)"
+      : isSkipped(vin) ? "skipped (source disabled, unchecked)"
       : "not found (unchecked)";
     log(`[rescrape] ${vin}: ${label}`);
   }
@@ -510,8 +560,14 @@ export async function refreshVins(
     const unchecked = entry.requested.filter(v => !found.has(v.toUpperCase()) && outcomes.get(v) !== "not_found");
     const parts: string[] = [];
     if (entry.error) parts.push(entry.error);
-    if (notFound.length > 0) parts.push(`no Edmunds results (re-check note): ${notFound.join(", ")}`);
-    if (unchecked.length > 0) parts.push(`not found (unchecked): ${unchecked.join(", ")}`);
+    if (entry.status === "disabled") {
+      // Nothing was asked of this source; list what it would have checked, minus VINs another source found
+      const skipped = entry.requested.filter(v => outcomes.get(v) !== "found");
+      if (skipped.length > 0) parts.push(`skipped (source disabled, unchecked): ${skipped.join(", ")}`);
+    } else {
+      if (notFound.length > 0) parts.push(`no Edmunds results (re-check note): ${notFound.join(", ")}`);
+      if (unchecked.length > 0) parts.push(`not found (unchecked): ${unchecked.join(", ")}`);
+    }
     insertScraperLog({
       refreshId: rescrapeId,
       source: entry.scraper,
@@ -526,7 +582,7 @@ export async function refreshVins(
     });
   }
 
-  return { updated, outcomes };
+  return { updated, outcomes, disabledVins };
 }
 
 // Run directly
