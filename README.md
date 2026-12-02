@@ -1,78 +1,99 @@
 # Tesla Model X HW4 Dashboard
 
-A local dashboard that aggregates used Tesla Model X listings from 8 sources, automatically detects HW4 hardware from the VIN, and filters for non-black interiors, 6-seat configurations, clean titles, and no accident history.
+A local dashboard that collects used Tesla Model X Plaid listings from 9 sources and identifies HW4 candidates from the VIN. The default view applies the filters listed under Smart Filtering; some unknown values pass.
 
 ![Dashboard](docs/screenshot-dashboard.png)
+
+*The screenshot is from an earlier version; some stats and buttons differ.*
 
 ## Features
 
 ### Multi-Source Aggregation
-Pulls listings from **8 sources** simultaneously and deduplicates by VIN:
+Pulls listings from **9 sources** and deduplicates them by VIN. Every source searches model years 2023-2027 (`src/scraper/model-years.ts`), and several also limit mileage, price or trim in their own search, so **Show all listings** is limited to what those searches return.
 
-| Source | Method | Data Quality |
-|--------|--------|-------------|
-| MarketCheck | REST API | Price, mileage, colors, dealer, title status, accident history |
-| AutoTrader | API scraping | Full listing details with images |
-| Edmunds | nodriver (undetected Chrome) | Full specs, battery health, title/accident history via Redux store |
-| Tesla Inventory | nodriver (undetected Chrome) | Official Tesla CPO/used inventory |
-| TrueCar | fetch + Cheerio | Price, mileage, trim, dealer info via JSON-LD |
-| eBay Motors | eBay Browse API + Playwright | Auction and fixed-price listings |
-| Cars.com | fetch + Cheerio | Embedded JSON with VIN and colors |
-| CarGurus | fetch + Cheerio | Listing details and deal ratings |
+| Source | Method | Notes |
+|--------|--------|-------|
+| Tesla Inventory | nodriver (undetected Chrome) | Official Tesla used inventory, with title status and accident history |
+| MarketCheck | REST API (`MARKETCHECK_API_KEY`) | Price, mileage, colors, dealer |
+| Auto.dev | REST API (`AUTO_DEV_API_KEY`) | Price, mileage, colors, dealer |
+| Autotrader | JSON endpoint, Playwright page as fallback | Title and accident flags from the vehicle-history summary |
+| TrueCar | fetch + Cheerio, run in a Node.js subprocess | Next.js page state (JSON-LD and cards as fallback), with title and accident history |
+| Edmunds | nodriver (undetected Chrome) | Page state (`__PRELOADED_STATE__` or `window.EDM.preloadedState`), with title and accident history; also re-checks single listings |
+| eBay Motors | eBay Browse API (`EBAY_CLIENT_ID`, `EBAY_CLIENT_SECRET`) | Auction and fixed-price listings |
+| Cars.com | nodriver (undetected Chrome) | Search cards (VIN from the card's data), with detail pages only for cards without a VIN |
+| CarGurus | fetch of a JSON search endpoint | Price, mileage, colors, dealer |
+
+Sites change and block scrapers. Each refresh logs every source's row count and status in the **Scraper Logs** panel. Some failures are only printed to the server console: CarGurus and Autotrader, for example, log an HTTP error there and record the run as empty, so an empty run may be a block.
 
 ### VIN-Based Intelligence
 
-- **HW4 detection** from VIN serial number heuristics:
+- **HW4 detection** from the VIN serial number:
   - 2024+ Model X = **Confirmed** HW4
-  - 2023 serial > 390,000 = **Confirmed**
-  - 2023 serial 385,000-390,000 = **Likely**
-  - 2023 serial 370,000-385,000 = **Uncertain** (flagged for manual verification)
+  - 2023, serial 390,000 or higher = **Confirmed**
+  - 2023, serial 385,000-389,999 = **Likely**
+  - 2023, serial 370,000-384,999 = **Uncertain** (flagged for manual verification)
 - **Seat count** decoded from VIN position 6 (5/6/7 seat)
 - **Trim** decoded from VIN position 8 (Long Range vs Plaid)
-- **Tesla option codes** parsed when available for definitive HW4/interior/seat confirmation
+- **Tesla option codes** parsed when available: they can confirm or rule out HW4, and fill in interior color and seat count when the VIN or listing does not give them
+
+### Plaid Only
+
+The dashboard keeps Model X **Plaid** listings only. A refresh drops listings whose trim is known and not Plaid. At every server start, Model X listings whose VIN does not say Plaid (position 8 is not 6) are deleted from the database (listings, price history and enrichment cache). Favorites, exclusions and overrides are kept.
 
 ### Smart Filtering
 
-The default view applies all filters automatically:
-- HW4 hardware only (confirmed, likely, or uncertain)
-- Non-black interiors (detects "All Black", "Ebony", "Charcoal", "Blk" variants; keeps two-tones like "Black and White")
-- 6-seat configuration (captain's chairs)
-- Clean title only (excludes salvage, rebuilt, flood, lemon, branded)
-- No accident history
-- Toggle "Show all listings" to see the full unfiltered dataset
+The default view shows a listing only if all of these hold:
+- HW4 status is confirmed, likely, uncertain or ask dealer
+- Interior is not black (black, ebony, charcoal, onyx, "blk"); two-tones with a light color, such as "Black and White", pass, and an unknown interior passes
+- 6 seats, or seat count unknown
+- Plaid, or trim unknown
+- Price $1,000-$85,000 (a missing price hides the listing)
+- Mileage 50,000 or less (unknown mileage passes)
+- Title is not branded (salvage, rebuilt, flood, lemon, junk, parts only, certificate of destruction, non-repairable, branded); an unknown title passes
+- No reported accident; unknown accident history passes
+- Seen in the last 14 days
+- Not excluded by you
+
+Toggle **Show all listings** to see every active listing in the database, including excluded, stale and filtered-out ones.
 
 ### Interactive Dashboard
 
 - **AG Grid** with sorting, column filtering, and pagination
-- **Color-coded HW4 badges** — click to manually cycle status (confirmed/likely/uncertain/ask dealer/no)
+- **Color-coded HW4 badges**: click to cycle the status (confirmed/likely/uncertain/ask dealer/no)
 - **Favorite/star** listings to pin them to the top
 - **Exclude** listings with optional reason (e.g., "bad photos", "overpriced")
+- **Edit** a listing's fields or its link; your edits survive refreshes and can be reset
 - **Thumbnail images** from listing photos
-- **Direct links** to original listings on dealer sites
-- **Per-source scraped counts** in the header (e.g., `edmunds 220/1183` = 220 scraped, 1183 primary in DB)
-- **Summary bar**: total listings, average price, price range, HW4 confirmed count, 6-seat count, favorites count
+- **Direct links** to each source's listing page, plus a dealer-site link when enrichment found one
+- **Re-scrape** and **Re-enrich** for selected rows: re-check listings at their source (a listing Edmunds no longer finds gets a **SOLD?** badge), or search dealer sites again
+- **Summary bar**: listing count, average price, price range, HW4 confirmed count, favorites count, how many listings are hidden as not seen in 14 days, and per-source chips (e.g., `edmunds 220/1183` = 220 scraped in the last run, 1183 in the database credited to Edmunds)
+- **Live refresh progress** per source, and a **Scraper Logs** panel with the history of each run
 
 ### Source Selection
 
-Choose which sources to refresh — skip slow scrapers when you only need a quick update from the API sources.
+Choose which sources to refresh. Skip slow scrapers when you only need a quick update from the API sources.
 
 ### Data Persistence
 
 - **SQLite database** (`bun:sqlite`) stores all listings with UPSERT logic
-- **Price history tracking** — records every price change with timestamp
+- **Price history tracking**: records each price change a refresh finds, with a timestamp (not your manual price edits, and not for a VIN whose price you have edited), in the `price_history` table; there is no view for it in the dashboard yet
 - **Excluded VINs** persist across refreshes with reasons
 - **HW4 manual overrides** survive data refreshes
 - **Favorites** persist independently
 
+### Enrichment (optional)
+
+With a Brave Search API key, the dashboard can search dealer sites for a listing's missing price, mileage, colors or photo. It only fills blank fields. Enrichment runs from **Re-enrich** on selected rows or `POST /api/enrich`, not during a normal refresh; a refresh re-applies results already found.
+
 ## Tech Stack
 
-- **[Bun](https://bun.sh)** — runtime, HTTP server, SQLite, bundler
-- **[AG Grid Community](https://www.ag-grid.com/)** — data grid (CDN, no build step)
-- **[Playwright](https://playwright.dev/)** — headless browser for eBay, Cars.com, CarGurus scrapers
-- **[nodriver](https://github.com/nicegui-io/nodriver)** — undetected Chrome for Edmunds and Tesla (bypasses Akamai Bot Manager)
-- **[Cheerio](https://cheerio.js.org/)** — HTML/JSON-LD parsing
-- **[MarketCheck API](https://www.marketcheck.com/)** — primary data source (requires API key)
-- **[NHTSA vPIC API](https://vpic.nhtsa.dot.gov/api/)** — free VIN decoding
+- **[Bun](https://bun.sh)**: runtime, HTTP server, SQLite
+- **[AG Grid Community](https://www.ag-grid.com/)**: data grid (CDN, no build step)
+- **[nodriver](https://github.com/ultrafunkamsterdam/nodriver)**: undetected Chrome for Tesla, Edmunds and Cars.com
+- **[Playwright](https://playwright.dev/)**: headless browser for the Autotrader fallback
+- **[Cheerio](https://cheerio.js.org/)**: HTML parsing for TrueCar
+- **[MarketCheck API](https://www.marketcheck.com/)**, **[Auto.dev API](https://auto.dev/)** and the **[eBay Browse API](https://developer.ebay.com/api-docs/buy/browse/overview.html)**: API sources (each needs its own key)
+- **[Brave Search API](https://brave.com/search/api/)**: optional enrichment
 
 Zero frontend build step. Single HTML file with inline CSS/JS served by Bun.
 
@@ -81,9 +102,10 @@ Zero frontend build step. Single HTML file with inline CSS/JS served by Bun.
 ### Prerequisites
 
 - [Bun](https://bun.sh) v1.3+
-- [Node.js](https://nodejs.org) 18+ (required for Playwright subprocess — Bun has a pipe incompatibility with Playwright)
-- [Python](https://python.org) 3.10+ with `nodriver` package (for Edmunds and Tesla scrapers)
-- A [MarketCheck](https://www.marketcheck.com/) API key (free tier available)
+- [Node.js](https://nodejs.org) 20.18.1+: TrueCar runs in a Node.js subprocess (`npx tsx`) because TrueCar blocks Bun's TLS fingerprint; `npx` downloads `tsx` on first use
+- [Python](https://python.org) 3.10+ as `python` on the PATH, with the `nodriver` package, and Google Chrome installed (for Tesla, Edmunds and Cars.com; nodriver opens a visible Chrome window)
+- `curl` on the PATH (used by enrichment)
+- API keys for the API sources you want to use (see Configure)
 
 ### Install
 
@@ -93,7 +115,10 @@ cd tesla-model-x-dashboard
 bun install
 npx playwright install chromium
 pip install nodriver
+mkdir data
 ```
+
+The database file is created on first start, but its folder must exist (`data/` by default).
 
 ### Configure
 
@@ -101,21 +126,36 @@ Create a `.env` file in the project root:
 
 ```env
 MARKETCHECK_API_KEY=your_api_key_here
-MARKETCHECK_API_SECRET=your_api_secret_here
+AUTO_DEV_API_KEY=your_api_key_here
+EBAY_CLIENT_ID=your_client_id_here
+EBAY_CLIENT_SECRET=your_client_secret_here
 
-# Optional: eBay Browse API credentials
-# EBAY_CLIENT_ID=
-# EBAY_CLIENT_SECRET=
+# Optional: enrichment
+# BRAVE_API_KEY=
+
+# Optional: server and database
+# PORT=3000
+# HOST=127.0.0.1
+# DASHBOARD_DB=data/listings.db
 ```
+
+- MarketCheck, Auto.dev and eBay Motors each fail their own run with an error if their key is missing; the other sources still run. Leave a source unchecked in the refresh dialog if you don't use it.
+- If `BRAVE_API_KEY` is not set at all, the key is read from the `brave-search` MCP server entry in `~/.claude.json`, if there is one. Setting it to an empty value turns enrichment off.
+- `DASHBOARD_DB` (default `data/listings.db`) is used by both the server and `bun run refresh`.
 
 ### Run
 
 ```bash
-# Start the dashboard server
+# Start the dashboard server (restarts on file changes)
 bun run dev
 
-# Open http://localhost:3000
+# Or without watching
+bun run start
+
+# Open http://127.0.0.1:3000
 ```
+
+The server listens on `127.0.0.1:3000` unless `HOST` or `PORT` says otherwise.
 
 ### Refresh Data
 
@@ -129,50 +169,72 @@ bun run refresh
 
 ```
 src/
-  server.ts              Bun.serve() on port 3000
-  db.ts                  SQLite via bun:sqlite (listings, price_history, excluded, favorites, hw4_overrides)
+  server.ts              Bun.serve() (127.0.0.1:3000 by default)
+  db.ts                  SQLite via bun:sqlite (listings, price_history, excluded_vins, favorites,
+                         hw4_overrides, url_overrides, listing_overrides, scraper_logs,
+                         enrichment_cache, meta)
   normalize.ts           Deduplication, VIN enrichment, filtering logic
+  rules.ts               Shared rules (black interior, branded title, number parsing)
+  completeness.ts        Completeness score that picks the best source for a VIN
   scraper/
     marketcheck.ts       MarketCheck REST API
     auto-dev.ts          Auto.dev REST API
-    autotrader.ts        AutoTrader API scraping (multi-sort strategy)
+    autotrader.ts        Autotrader JSON endpoint (multi-sort), Playwright fallback
     tesla.ts             Tesla inventory (nodriver subprocess)
-    truecar.ts           TrueCar (fetch + Cheerio, JSON-LD extraction)
-    edmunds.ts           Edmunds (nodriver subprocess, __PRELOADED_STATE__ extraction)
-    ebay-motors.ts       eBay Motors (Browse API + Playwright details)
-    cars-com.ts          Cars.com (fetch + Cheerio)
-    cargurus.ts          CarGurus (fetch + Cheerio)
-    run-in-node.ts       Node.js subprocess bridge for Playwright
+    truecar.ts           TrueCar (fetch + Cheerio, Next.js page state, JSON-LD fallback)
+    edmunds.ts           Edmunds (nodriver subprocess, page state; per-listing re-check)
+    ebay-motors.ts       eBay Motors (Browse API)
+    cars-com.ts          Cars.com (nodriver subprocess)
+    cargurus.ts          CarGurus (fetch of a JSON search endpoint)
+    enrich.ts            Optional enrichment via Brave Search
+    run-in-node.ts       Runs a scraper in a Node.js subprocess (used by TrueCar)
+    stealth-browser.ts   Playwright stealth launcher (not used)
+    model-years.ts       Model years every scraper searches
+    parse-number.ts      Number parsing for scraped text
+    process-util.ts      Subprocess helpers (process-tree kill)
     types.ts             Shared Listing/RawListing interfaces
   vin/
     hw4-check.ts         HW4 heuristic, seat count, trim from VIN
-    decoder.ts           NHTSA vPIC API integration
+    decoder.ts           NHTSA vPIC client (not used)
     option-codes.ts      Tesla option code decoder
 scripts/
   refresh.ts             Orchestrates all scrapers with progress callbacks
-  pw-scraper-runner.ts   Node.js entry point for Playwright scrapers
-  edmunds-fetch.py       Python nodriver scraper for Edmunds (anti-detection, paginated)
+  pw-scraper-runner.ts   Node.js entry point that run-in-node.ts starts for TrueCar
+                         (also runs eBay and CarGurus by hand)
   tesla-fetch.py         Python nodriver scraper for Tesla inventory
+  edmunds-fetch.py       Python nodriver scraper for Edmunds search pages
+  edmunds-vdp-fetch.py   Python nodriver scraper for single Edmunds listings
+  cars-com-fetch.py      Python nodriver scraper for Cars.com
 public/
   index.html             Single-file dashboard (AG Grid + vanilla JS)
+tests/                   bun test suites
 ```
 
 ## API Endpoints
 
 | Method | Path | Description |
 |--------|------|-------------|
-| GET | `/api/listings` | Filtered listings (`?all=true` for unfiltered) |
-| GET | `/api/sources` | Per-source scraped counts and DB attribution |
-| POST | `/api/refresh` | Start data refresh (`{ sources: ["marketcheck"] }` for selective) |
+| GET | `/api/listings` | Filtered listings (`?all=true` for every active listing) |
+| GET | `/api/sources` | Per-source scraped counts, DB attribution, and disabled sources with reasons |
+| POST | `/api/refresh` | Start a refresh: `{}` for all sources, `{ sources: ["marketcheck"] }` for some, or `{ vins: [{ vin, year, source }] }` to re-check single listings |
 | GET | `/api/refresh/progress` | Poll refresh progress (`?since=timestamp`) |
+| GET | `/api/refresh/stream` | Refresh progress as server-sent events |
 | POST | `/api/exclude` | Exclude a VIN (`{ vin, reason }`) |
 | DELETE | `/api/exclude` | Restore an excluded VIN (`{ vin }`) |
 | GET | `/api/excluded` | List all excluded VINs |
 | POST | `/api/hw4` | Override HW4 status (`{ vin, hw4Status }`) |
+| POST | `/api/url-override` | Set a listing's link (`{ vin, url }`) |
+| DELETE | `/api/url-override` | Remove a link override (`{ vin }`) |
+| GET | `/api/url-overrides` | List link overrides |
+| PATCH | `/api/listing` | Edit a listing's fields (`{ vin, fields }`) |
+| DELETE | `/api/listing-overrides` | Remove all field edits for a VIN (`{ vin }`) |
+| GET | `/api/listing-overrides` | List field edits |
 | POST | `/api/favorite` | Favorite a VIN (`{ vin, note }`) |
 | DELETE | `/api/favorite` | Unfavorite a VIN (`{ vin }`) |
 | GET | `/api/favorites` | List all favorites |
-| GET | `/api/scraper-logs` | Scraper run history with per-source stats |
+| GET | `/api/scraper-logs` | Scraper run history with per-source stats (`?limit=N`) |
+| POST | `/api/enrich` | Start enrichment of listings with missing fields |
+| POST | `/api/enrich-vins` | Start enrichment of given VINs (`{ vins: [...] }`) |
 
 ## HW4 Detection Logic
 
@@ -184,9 +246,9 @@ VIN: 7 S A X C B E 5 _ P F 3 8 5 1 2 3
 
 Position 4  = X         Model X
 Position 6  = B         6-seat (captain's chairs)
-Position 8  = 5         Long Range AWD
+Position 8  = 5         Long Range AWD (6 = Plaid)
 Position 10 = P         2023 model year
-Serial      = 385123    > 385,000 = HW4 likely
+Serial      = 385123    385,000-389,999 = HW4 likely
 ```
 
 | Model Year | Serial Range | HW4 Status |
