@@ -3,7 +3,9 @@ import { describe, test, expect, beforeEach, afterAll } from "bun:test";
 import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
-import { getDb, closeDb, upsertListings, markPossiblySold, getScraperLogs, getAllListings } from "../src/db.ts";
+import {
+  getDb, closeDb, upsertListings, markPossiblySold, getScraperLogs, getAllListings, saveEnrichment,
+} from "../src/db.ts";
 import {
   refresh, refreshVins, disabledReason, SCRAPERS, SOURCE_NAME_MAP,
   type ScraperDef, type ScraperStatus, type EdmundsVdpRunner,
@@ -192,6 +194,42 @@ describe("a disabled source's cars are left as they are", () => {
     expect(before.isActive).toBe(1);
     expect(before.lastSeen).toBe(OLD);
     expect(getAllListings().some(l => l.vin === CG)).toBe(true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe("re-check rows and the enrichment cache", () => {
+  test("a VIN asked of a disabled source and of Edmunds that comes back not_found is not listed as skipped", async () => {
+    upsertListings([listing(CG, "edmunds")]);
+    const { scrapers } = table();
+    scrapers.push({ name: "Stub Edmunds", key: "edmunds", timeout: 5000, fn: async () => [] });
+    const vdp: EdmundsVdpRunner = async () => ({ listings: [], outcomes: new Map([[CG, "not_found"]]) }) as any;
+    const res = await refreshVins(
+      [{ vin: CG, year: 2024, source: "cargurus" }, { vin: CG, year: 2024, source: "edmunds" }],
+      undefined, undefined, { scrapers, edmundsVdp: vdp },
+    );
+    expect(res.outcomes.get(CG)).toBe("not_found");
+    expect(res.disabledVins).toEqual([]);
+    const cg = getScraperLogs(10).find(l => l.source === "Stub CarGurus")!;
+    expect(cg.status).toBe("disabled");
+    expect(cg.errorMessage).toBe(REASON);
+  });
+
+  // Scope (4h review r1): the flag stops the source's scraper. Filling blank fields from the
+  // enrichment cache is not a scraper result; it runs for every car, whatever its source, in
+  // refresh, refreshVins and the enrichment run itself, and never overwrites a value.
+  test("the enrichment cache fills a disabled source's blanks exactly as for any other car", async () => {
+    upsertListings([listing(CG, "cargurus", { interiorColor: "", imageUrl: null }), listing(T2, "tesla", { interiorColor: "", imageUrl: null })]);
+    for (const vin of [CG, T2]) {
+      saveEnrichment(vin, { price: null, mileage: null, interiorColor: "Black", exteriorColor: null, imageUrl: "https://img.example/x.jpg", dealerUrl: null, searchedAt: OLD } as any);
+    }
+    const { scrapers } = table();
+    await refresh(undefined, undefined, undefined, { scrapers });
+    for (const vin of [CG, T2]) {
+      expect(row(vin).interiorColor).toBe("Black");
+      expect(row(vin).imageUrl).toBe("https://img.example/x.jpg");
+      expect(row(vin).lastSeen).toBe(OLD);
+    }
   });
 });
 

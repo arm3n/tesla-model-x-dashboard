@@ -561,8 +561,8 @@ export async function refreshVins(
     const parts: string[] = [];
     if (entry.error) parts.push(entry.error);
     if (entry.status === "disabled") {
-      // Nothing was asked of this source; list what it would have checked, minus VINs another source found
-      const skipped = entry.requested.filter(v => outcomes.get(v) !== "found");
+      // Nothing was asked of this source; list the VINs it would have checked that are still unchecked
+      const skipped = entry.requested.filter(v => outcomes.get(v) === "unchecked");
       if (skipped.length > 0) parts.push(`skipped (source disabled, unchecked): ${skipped.join(", ")}`);
     } else {
       if (notFound.length > 0) parts.push(`no Edmunds results (re-check note): ${notFound.join(", ")}`);

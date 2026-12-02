@@ -1366,8 +1366,8 @@
       const container = document.getElementById('sourceCheckboxes');
       container.innerHTML = ALL_SOURCES.map(s => {
         if (isDisabledSource(s)) {
-          const reason = `Disabled: ${disabledSources[s]}`;
-          return `<label class="source-checkbox disabled" title="${escapeHtml(reason)}">
+          const reason = disabledSources[s];
+          return `<label class="source-checkbox disabled" title="${escapeHtml(`Disabled: ${reason}`)}">
           <input type="checkbox" value="${escapeHtml(s)}" disabled>
           <span class="src-label">${escapeHtml(s)}</span>
           <span class="src-info">${escapeHtml(reason)}</span>
