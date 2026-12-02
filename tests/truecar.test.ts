@@ -129,15 +129,16 @@ function apolloHtml(o: ApolloOpts): string {
   if (o.postalCode !== null) withinRadius.postalCode = o.postalCode ?? "92037";
   const args = { dealType: "PURCHASE", filters: { fallbackStrategy: "SIMPLE", withinRadius }, first: 30, offset: 0, sort: "BEST_MATCH" };
   const edge = (i: number) => ({ distance: o.distances?.[i] ?? 10.5, node: { __ref: `ConsumerSummaryListing:${i}` } });
+  // The sponsored search comes first, so only its sponsored flag keeps it out.
+  if (o.sponsored) {
+    const sArgs = { dealType: "PURCHASE", filters: {}, first: 3, offset: 0, sponsored: true };
+    state.ROOT_QUERY[`marketplaceListingSearch(${JSON.stringify(sArgs)})`] = { totalCount: o.sponsored.length, pageInfo: { hasNextPage: false }, edges: o.sponsored.map(edge) };
+  }
   if (!o.noSearch) {
     const main: any = { pageInfo: { hasNextPage: o.hasNextPage ?? false, endCursor: "c" } };
     if (o.totalCount !== undefined) main.totalCount = o.totalCount;
     if (o.edges !== null) main.edges = (o.edges ?? o.ids).map(edge);
     state.ROOT_QUERY[`marketplaceListingSearch(${JSON.stringify(args)})`] = main;
-  }
-  if (o.sponsored) {
-    const sArgs = { dealType: "PURCHASE", filters: {}, first: 3, offset: 0, sponsored: true };
-    state.ROOT_QUERY[`marketplaceListingSearch(${JSON.stringify(sArgs)})`] = { totalCount: o.sponsored.length, pageInfo: { hasNextPage: false }, edges: o.sponsored.map(edge) };
   }
   const next = JSON.stringify({ props: { pageProps: { __APOLLO_STATE__: state } } });
   const ld = o.jsonLd ? `<script type="application/ld+json">${o.jsonLd}</script>` : "";
@@ -233,6 +234,33 @@ describe("TrueCar Apollo extractor", () => {
       ["clean", "clean"], ["branded", "accident"], [null, "unknown"],
     ]);
   });
+
+  test("a non-sponsored search with edges wins over an earlier one without edges", () => {
+    const state: any = { ...DEALERS, "ConsumerSummaryListing:1": carObj(1), "ConsumerSummaryListing:2": carObj(2), ROOT_QUERY: {
+      'marketplaceListingSearch({"first":0})': { totalCount: 99, pageInfo: { hasNextPage: true } },
+      'marketplaceListingSearch({"first":30})': { totalCount: 1, pageInfo: { hasNextPage: false }, edges: [{ node: { __ref: "ConsumerSummaryListing:2" } }] },
+    } };
+    const html = `<script id="__NEXT_DATA__" type="application/json">${JSON.stringify({ props: { pageProps: { __APOLLO_STATE__: state } } })}</script>`;
+    const r = extractFromApollo(html)!;
+    expect(r.listings.map((c) => c.vin)).toEqual([vinAt(2)]);
+    expect(r.search.totalCount).toBe(1);
+  });
+
+  test("a VIN that is not 17 characters is skipped; city-only and state-only locations are kept", () => {
+    const short = carObj(1); short.vehicle.vin = "7SAXCBE60PF00001";
+    const cityOnly = carObj(2, { dealer: "ListingDealership:c" });
+    const stateOnly = carObj(3, { dealer: "ListingDealership:s" });
+    const html = apolloHtml({ ids: [1, 2, 3], cars: { 1: short, 2: cityOnly, 3: stateOnly } }).replace(
+      '"ROOT_QUERY"',
+      '"ListingDealership:c":{"name":"C","location":{"geolocation":{"city":" Reno "}}},"ListingDealership:s":{"name":"S","location":{"geolocation":{"state":"NV"}}},"ROOT_QUERY"');
+    const l = extractFromApollo(html)!.listings;
+    expect(l.map((c) => [c.vin, c.dealerLocation])).toEqual([[vinAt(2), "Reno"], [vinAt(3), "NV"]]);
+  });
+
+  test("an empty postal code is left out of the search line", async () => {
+    const r = await run([apolloHtml({ ids: [1], postalCode: "  ", totalCount: 1 })]);
+    expect(r.progress).toContain("[TrueCar] Search parameters: radius 75 mi; 1 total search results, 1 on this page");
+  });
 });
 
 describe("TrueCar JSON-LD parser", () => {
@@ -298,8 +326,9 @@ describe("TrueCar Apollo paging", () => {
     expect(empty.error).toBeInstanceOf(ScraperIncompleteError);
     expect(String((empty.error as Error).message)).toContain("3 of ? listings");
     expect(empty.streamed.length).toBe(3);
-    const emptyApollo = await run([p1, apolloHtml({ ids: [], hasNextPage: false, totalCount: 3 })]);
+    const emptyApollo = await run([apolloHtml({ ids: ids(0, 3), hasNextPage: true, totalCount: 45 }), apolloHtml({ ids: [], hasNextPage: false, totalCount: 0 })]);
     expect(emptyApollo.error).toBeInstanceOf(ScraperIncompleteError);
+    expect(String((emptyApollo.error as Error).message)).toContain("3 of 45 listings");
   });
 
   test("hasNextPage true, then a real page 2 with hasNextPage false: both kept, no third fetch", async () => {

@@ -73,7 +73,7 @@ export function extractFromApollo(html: string): { listings: RawListing[]; searc
   for (const [key, value] of Object.entries<any>(rootQuery)) {
     if (!key.startsWith(SEARCH_PREFIX)) continue;
     let args: any = null;
-    try { args = JSON.parse(key.slice(SEARCH_PREFIX.length, -1)); } catch { args = null; }
+    try { args = JSON.parse(key.slice(SEARCH_PREFIX.length, key.lastIndexOf(")"))); } catch { args = null; }
     if (args?.sponsored === true) continue;
     const hasEdges = Array.isArray(value?.edges);
     if (main === null || (hasEdges && !Array.isArray(main?.edges))) {
@@ -102,7 +102,7 @@ export function extractFromApollo(html: string): { listings: RawListing[]; searc
     hasNextPage: typeof main?.pageInfo?.hasNextPage === "boolean" ? main.pageInfo.hasNextPage : null,
     totalCount: typeof main?.totalCount === "number" ? main.totalCount : null,
     radius: typeof radius === "number" ? radius : null,
-    postalCode: typeof postalCode === "string" ? postalCode : null,
+    postalCode: typeof postalCode === "string" && postalCode.trim() ? postalCode.trim() : null,
     edgeCount: Array.isArray(main?.edges) ? main.edges.length : null,
   };
   return { listings, search };
@@ -121,7 +121,7 @@ function mapApolloListing(obj: any, deref: (v: any) => any): RawListing | null {
   const dealerLocation = city && st ? `${city}, ${st}` : city || st;
 
   let imageUrl: string | null = null;
-  const galleryKey = Object.keys(obj).find((k) => k.startsWith("galleryImages"));
+  const galleryKey = Object.keys(obj).find((k) => k.startsWith("galleryImages") && Array.isArray(obj[k]?.edges));
   const edges = galleryKey ? obj[galleryKey]?.edges : null;
   if (Array.isArray(edges)) {
     for (const e of edges) {
@@ -372,7 +372,6 @@ export async function scrapeTrueCar(
     const html = await res.text();
     const apollo = extractFromApollo(html);
     const pageListings = apollo ? apollo.listings : extractFromHtml(html);
-    if (apollo?.search.totalCount != null) lastTotal = apollo.search.totalCount;
     if (pg === 1 && apollo) {
       const line = searchLine(apollo.search);
       if (line) log(line);
@@ -413,6 +412,8 @@ export async function scrapeTrueCar(
     }
 
     prevSaidMore = apollo ? apollo.search.hasNextPage : null;
+    // The total quoted by a later incomplete error is the one from a page that brought cars.
+    if (apollo?.search.totalCount != null) lastTotal = apollo.search.totalCount;
     await d.sleep(2000 + Math.random() * 1500);
   }
 

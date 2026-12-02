@@ -126,6 +126,39 @@ describe("runScraperInNode", () => {
     expect(events.some((m) => m.includes("__PW_") || m.includes("stderr only"))).toBe(false);
   });
 
+  test("a log line reaches onProgress while the child is still waiting, and a line after the last marker is kept", async () => {
+    const n = ++fakeCounter;
+    const release = join(TMP, `release${n}`);
+    const result = join(TMP, `result${n}.txt`);
+    const page = JSON.stringify([listing(0)]);
+    const script = `
+const fs = require("fs");
+const NL = String.fromCharCode(10);
+process.stdout.write("[TrueCar] waiting line" + NL);
+const t0 = Date.now();
+const tick = () => {
+  const ok = fs.existsSync(${JSON.stringify(release)});
+  if (!ok && Date.now() - t0 < 5000) return setTimeout(tick, 20);
+  fs.writeFileSync(${JSON.stringify(result)}, ok ? "released" : "timeout");
+  process.stdout.write(NL + "__PW_PAGE__" + ${JSON.stringify(page)} + "__PW_PAGE_END__" + NL);
+  process.stdout.write("[TrueCar] trailing line");
+  process.stderr.write("[pw-runner] stderr only" + NL);
+  process.stdout.write("", () => process.exit(0));
+};
+tick();
+`;
+    const file = join(TMP, `handshake${n}.js`);
+    writeFileSync(file, script);
+    const progress: string[] = [];
+    const r = await runScraperInNode("truecar", undefined, { cmd: [process.execPath, file], timeoutMs: 30_000 }, (m) => {
+      progress.push(m);
+      if (m === "[TrueCar] waiting line") writeFileSync(release, "go");
+    });
+    expect(readFileSync(result, "utf8")).toBe("released");
+    expect(r.length).toBe(1);
+    expect(progress).toEqual(["[TrueCar] waiting line", "[TrueCar] trailing line"]);
+  }, 15_000);
+
   test("exit 6 for the no-new-cars rule: 'Incomplete after N listings' plus the child's reason, cars kept", async () => {
     const reason = "TrueCar page 2 brought no new cars after page 1 said more were left: 30 of 45 listings";
     const f = fake([30], 6, { stderr: `[pw-runner] Error running truecar: ${reason}` });
