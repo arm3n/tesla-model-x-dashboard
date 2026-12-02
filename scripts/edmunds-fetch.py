@@ -1,6 +1,7 @@
 """
 Fetches Edmunds used Model X inventory using nodriver (undetected Chrome).
-Extracts rich listing data from __PRELOADED_STATE__ across multiple pages.
+Extracts rich listing data from the page state (window.__PRELOADED_STATE__,
+now window.EDM.preloadedState) across multiple pages.
 Edmunds embeds a Redux store with inventory data, vehicle history, battery
 health scores, and dealer info — significantly richer than DOM scraping.
 
@@ -52,8 +53,8 @@ def fail(code, reason):
 # JS to extract inventory data from Edmunds' Redux store
 EXTRACT_STATE_JS = """
 (() => {
-    const state = window.__PRELOADED_STATE__;
-    if (!state) return JSON.stringify({missing: 'no __PRELOADED_STATE__'});
+    const state = window.__PRELOADED_STATE__ || (window.EDM && window.EDM.preloadedState);
+    if (!state) return JSON.stringify({missing: 'no __PRELOADED_STATE__ or EDM.preloadedState'});
     if (!state.inventory) return JSON.stringify({missing: 'no inventory (top-level keys: ' + Object.keys(state).slice(0, 15).join(',') + ')'});
 
     const sr = state.inventory.searchResults;
@@ -117,7 +118,8 @@ EXTRACT_STATE_JS = """
             lemonHistory: history.lemonHistory ?? null,
             frameDamage: history.frameDamage ?? null,
             noAccidents: history.noAccidents ?? null,
-            accidentText: history.accidentText || null,
+            accidentText: history.accidentText ?? null,
+            titleDescription: history.titleDescription ?? null,
             ownerText: history.ownerText || null,
             rangeScore: recurrent.rangeScore || null,
             expectedRangeMin: recurrent.expectedRange?.min || null,
@@ -154,15 +156,23 @@ EXTRACT_STATE_JS = """
 # JS to find the "Next" pagination link href
 CLICK_NEXT_JS = """
 (() => {
-    // Edmunds pagination: "Next" link has aria-label="Go to the next page"
-    // and class "arrow-link" inside a .common-pagination container
-    const nextLink = document.querySelector('a[aria-label="Go to the next page"]')
-        || document.querySelector('a.arrow-link:not(.disabled)')
-        || Array.from(document.querySelectorAll('.common-pagination a, .pagination-component a'))
-            .find(a => a.textContent.trim() === 'Next' && !a.classList.contains('disabled'));
+    // Edmunds pagination: the "Next" control has aria-label="Go to the next page".
+    // It is now a <button ... to="/inventory/srp.html?...&pagenumber=N"> with no
+    // href; older pages used an <a href>. A bare .arrow-link is never used: on
+    // page 2+ the enabled "Previous" arrow comes first.
+    const enabled = el => !el.classList.contains('disabled') && !el.hasAttribute('disabled');
+    const nextLink = Array.from(document.querySelectorAll(
+            'a[aria-label="Go to the next page"], button[aria-label="Go to the next page"]'))
+            .find(enabled)
+        || Array.from(document.querySelectorAll(
+            '.common-pagination a, .common-pagination button, .pagination-component a, .pagination-component button'))
+            .find(el => el.textContent.trim() === 'Next' && enabled(el));
     if (!nextLink) return 'none';
     nextLink.scrollIntoView({behavior: 'smooth', block: 'center'});
-    return nextLink.href || 'found-no-href';
+    if (nextLink.href) return nextLink.href;
+    const to = nextLink.getAttribute('to');
+    if (to) return new URL(to, location.origin).href;
+    return 'found-no-href';
 })()
 """
 
@@ -195,6 +205,9 @@ async def extract_page_data(page, page_num, all_items, seen_vins):
         print(f"[Edmunds] No state on page {page_num}", file=sys.stderr)
         return None
 
+    if not isinstance(result, str):
+        print(f"[Edmunds] Page script error on page {page_num}", file=sys.stderr)
+        return None
     data = json.loads(result)
     if data.get("missing"):
         print(f"[Edmunds] Page state missing on page {page_num}: {data['missing']}", file=sys.stderr)
@@ -304,7 +317,7 @@ async def _run(browser):
 
         # Find and note the Next link
         next_href = await page.evaluate(CLICK_NEXT_JS)
-        if next_href == "none":
+        if not isinstance(next_href, str) or next_href == "none":
             fail(4, f"No Next link on page {page_num - 1} of {total_pages}")
             break
 

@@ -19,8 +19,9 @@ import json
 import sys
 import random
 
-# JS function expression, called with the target VIN, that reads
-# __PRELOADED_STATE__ on the SRP page. Primary path is SRP results; VDP paths
+# JS function expression, called with the target VIN, that reads the page
+# state on the SRP page (window.__PRELOADED_STATE__, now
+# window.EDM.preloadedState; the old name wins when both exist). Primary path is SRP results; VDP paths
 # kept as fallback. Returns JSON with status:
 #   found     - a candidate whose vin equals the target (any position)
 #   not_found - SRP results is an array and is empty
@@ -29,8 +30,8 @@ import random
 EXTRACT_VDP_JS = """
 ((target) => {
     target = String(target || '').toUpperCase();
-    const state = window.__PRELOADED_STATE__;
-    if (!state || typeof state !== 'object') return JSON.stringify({status: 'blocked', reason: 'no __PRELOADED_STATE__'});
+    const state = window.__PRELOADED_STATE__ || (window.EDM && window.EDM.preloadedState);
+    if (!state || typeof state !== 'object') return JSON.stringify({status: 'blocked', reason: 'no __PRELOADED_STATE__ or EDM.preloadedState'});
 
     // VDP paths (fallback if page structure changes)
     const candidates = [
@@ -100,7 +101,8 @@ EXTRACT_VDP_JS = """
                 lemonHistory: history.lemonHistory ?? null,
                 frameDamage: history.frameDamage ?? null,
                 noAccidents: history.noAccidents ?? null,
-                accidentText: history.accidentText || null,
+                accidentText: history.accidentText ?? null,
+                titleDescription: history.titleDescription ?? null,
                 ownerText: history.ownerText || null,
                 rangeScore: recurrent.rangeScore || null,
                 expectedRangeMin: recurrent.expectedRange?.min || null,

@@ -115,10 +115,12 @@ describe("Edmunds markers", () => {
 describe("Edmunds extractor (real EXTRACT_VDP_JS)", () => {
   const py = readFileSync(VDP_SCRIPT, "utf8");
   const snippet = py.split('EXTRACT_VDP_JS = """')[1]!.split('"""')[0]!;
-  function extract(state: unknown, target: string): any {
-    const fn = new Function("window", `return ${snippet.trim()};`)({ __PRELOADED_STATE__: state });
+  function extractWin(win: unknown, target: string): any {
+    const fn = new Function("window", `return ${snippet.trim()};`)(win);
     return JSON.parse(fn(target));
   }
+  const extract = (state: unknown, target: string): any => extractWin({ __PRELOADED_STATE__: state }, target);
+  const edm = (state: unknown, target: string): any => extractWin({ EDM: { preloadedState: state } }, target);
   const srp = (results: unknown) => ({ inventory: { searchResults: { inventories: { results } } } });
   const srpRow = (vin: string) => ({ vin, prices: { displayPrice: 79000 }, vehicleInfo: { mileage: 10500, styleInfo: { year: 2024, trim: "Plaid" } } });
 
@@ -140,6 +142,67 @@ describe("Edmunds extractor (real EXTRACT_VDP_JS)", () => {
   });
   test("target matching ignores case", () => {
     expect(extract(srp([srpRow(A)]), A.toLowerCase()).status).toBe("found");
+  });
+
+  // 4g-E: Edmunds now sets window.EDM.preloadedState instead of __PRELOADED_STATE__.
+  test("state under window.EDM.preloadedState: found / not_found / blocked", () => {
+    expect(edm(srp([srpRow(A)]), A).status).toBe("found");
+    expect(edm(srp([]), A).status).toBe("not_found");
+    expect(edm(srp([srpRow(OTHER)]), A).status).toBe("blocked");
+  });
+  test("neither state present gives blocked naming both places", () => {
+    const out = extractWin({}, A);
+    expect(out.status).toBe("blocked");
+    expect(out.reason).toContain("EDM.preloadedState");
+    expect(extractWin({ EDM: {} }, A).status).toBe("blocked");
+  });
+  test("both present: the old __PRELOADED_STATE__ wins", () => {
+    expect(extractWin({ __PRELOADED_STATE__: srp([]), EDM: { preloadedState: srp([srpRow(A)]) } }, A).status).toBe("not_found");
+  });
+  test("found item carries titleDescription and a numeric accidentText 0 (not null)", () => {
+    const row = { ...srpRow(A), historyInfo: { cleanTitle: false, titleDescription: "Lemon reported", accidentText: 0 } };
+    const out = edm(srp([row]), A);
+    expect(out.status).toBe("found");
+    expect(out.item.titleDescription).toBe("Lemon reported");
+    expect(out.item.accidentText).toBe(0);
+    const s = edm(srp([{ ...srpRow(A), historyInfo: { accidentText: "0" } }]), A);
+    expect(s.item.accidentText).toBe("0");
+  });
+});
+
+// ---------------------------------------------------------------------------
+describe("Edmunds history mapping (parseItem via parseVdpOutput)", () => {
+  function mapped(history: Record<string, unknown>) {
+    const item = { vin: A, price: 79000, mileage: 10500, year: 2024, trim: "Plaid", ...history };
+    const r = parseVdpOutput([A], `__VDP_RESULT__${JSON.stringify(item)}__END_VDP__
+`);
+    return r.listings[0]!;
+  }
+  test("title: old fields keep today's order", () => {
+    expect(mapped({ cleanTitle: true, titleDescription: "Lemon reported" }).titleStatus).toBe("clean");
+    expect(mapped({ cleanTitle: false, salvageHistory: true }).titleStatus).toBe("salvage");
+    expect(mapped({ cleanTitle: false, lemonHistory: true }).titleStatus).toBe("lemon");
+  });
+  test("title: cleanTitle false with a lemon description is lemon, otherwise branded", () => {
+    expect(mapped({ cleanTitle: false, titleDescription: "Lemon reported" }).titleStatus).toBe("lemon");
+    expect(mapped({ cleanTitle: false, titleDescription: "Manufacturer buyback reported" }).titleStatus).toBe("branded");
+    expect(mapped({ cleanTitle: false, titleDescription: "Frame damage reported" }).titleStatus).toBe("branded");
+    expect(mapped({ cleanTitle: false }).titleStatus).toBe("branded");
+    expect(mapped({}).titleStatus).toBeNull();
+  });
+  test("accidents: noAccidents wins when present", () => {
+    expect(mapped({ noAccidents: true, accidentText: "2" }).accidentHistory).toBe("clean");
+    expect(mapped({ noAccidents: false, accidentText: "0" }).accidentHistory).toBe("accident");
+  });
+  test("accidents: accidentText digits map 0 to clean, 1+ to accident, anything else unknown", () => {
+    expect(mapped({ accidentText: "0" }).accidentHistory).toBe("clean");
+    expect(mapped({ accidentText: 0 }).accidentHistory).toBe("clean");
+    expect(mapped({ accidentText: "1" }).accidentHistory).toBe("accident");
+    expect(mapped({ accidentText: "2" }).accidentHistory).toBe("accident");
+    expect(mapped({ accidentText: "" }).accidentHistory).toBe("unknown");
+    expect(mapped({ accidentText: null }).accidentHistory).toBe("unknown");
+    expect(mapped({ accidentText: "unknown" }).accidentHistory).toBe("unknown");
+    expect(mapped({}).accidentHistory).toBe("unknown");
   });
 });
 

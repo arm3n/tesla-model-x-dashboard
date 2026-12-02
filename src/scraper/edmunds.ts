@@ -35,16 +35,22 @@ function parseItem(item: any): RawListing | null {
     ? `https://www.edmunds.com/tesla/model-x/${year}/vin/${vin}/`
     : `https://www.edmunds.com/tesla/model-x/inventory/?vin=${vin}`;
 
-  // Map history fields
+  // Map history fields. Edmunds dropped salvageHistory/lemonHistory/noAccidents
+  // (late 2026); the fallbacks read titleDescription and accidentText only when
+  // the old fields are absent.
   let titleStatus: string | null = null;
   if (item.cleanTitle === true) titleStatus = "clean";
   else if (item.salvageHistory === true) titleStatus = "salvage";
   else if (item.lemonHistory === true) titleStatus = "lemon";
+  else if (item.cleanTitle === false && /lemon/i.test(String(item.titleDescription ?? ""))) titleStatus = "lemon";
   else if (item.cleanTitle === false) titleStatus = "branded";
 
   let accidentHistory: "clean" | "accident" | "unknown" = "unknown";
   if (item.noAccidents === true) accidentHistory = "clean";
   else if (item.noAccidents === false) accidentHistory = "accident";
+  else if (item.accidentText !== null && item.accidentText !== undefined && /^\d+$/.test(String(item.accidentText))) {
+    accidentHistory = Number(item.accidentText) === 0 ? "clean" : "accident";
+  }
 
   // Listed date from epoch ms
   const listedEpoch = item.listedSince ?? item.firstPublishedDate ?? null;
@@ -75,7 +81,8 @@ function parseItem(item: any): RawListing | null {
 /**
  * Scrapes Edmunds used Model X inventory using a Python subprocess
  * (nodriver / undetected Chrome) to bypass Akamai Bot Manager.
- * Extracts rich data from __PRELOADED_STATE__ across paginated results.
+ * Extracts rich data from the page state (__PRELOADED_STATE__, now
+ * window.EDM.preloadedState) across paginated results.
  */
 /** Injectable for tests: the command to run and the internal timeout. */
 export interface EdmundsDeps {
