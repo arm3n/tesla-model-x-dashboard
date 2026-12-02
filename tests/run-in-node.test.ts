@@ -115,6 +115,28 @@ describe("runScraperInNode", () => {
     await expect(runScraperInNode("truecar", undefined, f.opts)).rejects.toThrow(/likely failed silently/);
     expect(f.runs()).toBe(2);
   });
+
+  test("onProgress gets each stdout log line as it arrives, never a marker or a stderr line", async () => {
+    const f = fake([3, 2], 0, { final: true, stderr: "[pw-runner] stderr only" });
+    const events: string[] = [];
+    const r = await runScraperInNode("truecar", (b) => events.push(`page ${b.length}`), f.opts, (m) => events.push(m));
+    expect(r.length).toBe(5);
+    // Page 1's log line arrives before page 1's batch, page 2's before page 2's: not buffered to exit.
+    expect(events).toEqual(["[TrueCar] page log line", "page 3", "[TrueCar] page log line", "page 2"]);
+    expect(events.some((m) => m.includes("__PW_") || m.includes("stderr only"))).toBe(false);
+  });
+
+  test("exit 6 for the no-new-cars rule: 'Incomplete after N listings' plus the child's reason, cars kept", async () => {
+    const reason = "TrueCar page 2 brought no new cars after page 1 said more were left: 30 of 45 listings";
+    const f = fake([30], 6, { stderr: `[pw-runner] Error running truecar: ${reason}` });
+    const streamed: string[] = [];
+    const err = await runScraperInNode("truecar", (b) => streamed.push(...b.map((x) => x.vin)), f.opts).catch((e) => e);
+    expect(err).toBeInstanceOf(ScraperIncompleteError);
+    expect(err.message.startsWith("Incomplete after 30 listings")).toBe(true);
+    expect(err.message).toContain(reason);
+    expect(err.message).not.toContain("cap");
+    expect(streamed.length).toBe(30);
+  });
 });
 
 describe("Node runner through refresh()", () => {

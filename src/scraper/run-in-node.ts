@@ -20,7 +20,7 @@ export const PW_PAGE_START = "__PW_PAGE__";
 export const PW_PAGE_END = "__PW_PAGE_END__";
 export const PW_RESULTS_START = "__PW_RESULTS_START__";
 export const PW_RESULTS_END = "__PW_RESULTS_END__";
-/** Runner exit code for ScraperIncompleteError (page cap reached with pages left). */
+/** Runner exit code for ScraperIncompleteError (a cap or a page rule left cars unread). */
 export const PW_EXIT_INCOMPLETE = 6;
 
 /** Injectable for tests: the command to run and the timeout. */
@@ -35,7 +35,8 @@ export interface NodeRunnerOpts {
  * TLS fingerprint is blocked by some sites. Only called from Bun.
  *
  * - stdout is read as it arrives; each per-page marker is forwarded through
- *   onPartialResults straight away.
+ *   onPartialResults straight away, and every other stdout line goes to
+ *   onProgress as it arrives (stderr stays console-only).
  * - A non-zero exit throws (exit 6 as ScraperIncompleteError). It is retried
  *   once only if no pages arrived, so pages are never forwarded twice.
  * - On timeout the whole process tree is killed and ScraperTimeoutError is
@@ -45,7 +46,9 @@ export async function runScraperInNode(
   scraperName: string,
   onPartialResults?: (batch: RawListing[]) => void,
   opts: Partial<NodeRunnerOpts> = {},
+  onProgress?: (msg: string) => void,
 ): Promise<RawListing[]> {
+  const out = (text: string) => logLines(text, onProgress);
   const o: NodeRunnerOpts = { cmd: ["npx", "tsx", RUNNER_SCRIPT, scraperName], timeoutMs: 55_000, ...opts };
 
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
@@ -79,7 +82,7 @@ export async function runScraperInNode(
         if (start !== -1 && (resStart === -1 || start < resStart)) {
           const end = stdoutBuf.indexOf(PW_PAGE_END, start);
           if (end === -1) break; // wait for the rest of this page
-          logLines(stdoutBuf.slice(0, start));
+          out(stdoutBuf.slice(0, start));
           const json = stdoutBuf.slice(start + PW_PAGE_START.length, end);
           stdoutBuf = stdoutBuf.slice(end + PW_PAGE_END.length);
           try {
@@ -96,7 +99,7 @@ export async function runScraperInNode(
         if (resStart !== -1) {
           const resEnd = stdoutBuf.indexOf(PW_RESULTS_END, resStart);
           if (resEnd === -1) break;
-          logLines(stdoutBuf.slice(0, resStart));
+          out(stdoutBuf.slice(0, resStart));
           finalJson = stdoutBuf.slice(resStart + PW_RESULTS_START.length, resEnd).trim();
           stdoutBuf = stdoutBuf.slice(resEnd + PW_RESULTS_END.length);
           continue;
@@ -105,9 +108,9 @@ export async function runScraperInNode(
         // line (the runner starts every marker on a new line, so a marker
         // that is still arriving is always in that partial line).
         const nl = stdoutBuf.lastIndexOf("\n");
-        if (final) { logLines(stdoutBuf); stdoutBuf = ""; }
+        if (final) { out(stdoutBuf); stdoutBuf = ""; }
         else if (nl !== -1) {
-          logLines(stdoutBuf.slice(0, nl));
+          out(stdoutBuf.slice(0, nl));
           stdoutBuf = stdoutBuf.slice(nl + 1);
         }
         break;
@@ -145,7 +148,7 @@ export async function runScraperInNode(
 
     if (exitCode !== 0) {
       if (exitCode === PW_EXIT_INCOMPLETE) {
-        throw new ScraperIncompleteError(`Stopped at a cap after ${streamed.length} listings: ${errTail}`);
+        throw new ScraperIncompleteError(`Incomplete after ${streamed.length} listings: ${errTail}`);
       }
       if (attempt < MAX_RETRIES && streamed.length === 0) {
         console.log(`${label} Subprocess exited with code ${exitCode}, retrying...`);
@@ -192,8 +195,11 @@ export async function runScraperInNode(
   return [];
 }
 
-function logLines(text: string) {
+function logLines(text: string, onProgress?: (msg: string) => void) {
   for (const line of text.split("\n")) {
-    if (line.trim()) console.log(line.trimEnd());
+    if (!line.trim()) continue;
+    const msg = line.trimEnd();
+    console.log(msg);
+    onProgress?.(msg);
   }
 }

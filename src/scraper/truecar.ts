@@ -32,7 +32,145 @@ const realDeps = (): TrueCarDeps => ({
   inProcess: false,
 });
 
-function extractFromHtml(html: string): RawListing[] {
+/** The main search's own paging and request fields (null when absent). */
+export interface TrueCarSearchInfo {
+  hasNextPage: boolean | null;
+  totalCount: number | null;
+  radius: number | null;
+  postalCode: string | null;
+  /** Number of edges (results) the main search has on this page. */
+  edgeCount: number | null;
+}
+
+const SEARCH_PREFIX = "marketplaceListingSearch(";
+
+/**
+ * Read the listings from the page's Apollo cache (`__NEXT_DATA__`).
+ * Returns null when there is no usable Apollo data or it yields no listings
+ * and has no main search with an `edges` array; the JSON-LD and DOM parsers
+ * then run. A main search with `edges: []` means zero cars (no fallback).
+ */
+export function extractFromApollo(html: string): { listings: RawListing[]; search: TrueCarSearchInfo } | null {
+  const $ = cheerio.load(html);
+  const text = $("script#__NEXT_DATA__").first().text();
+  if (!text) return null;
+  let state: any;
+  try {
+    state = JSON.parse(text)?.props?.pageProps?.__APOLLO_STATE__;
+  } catch {
+    return null;
+  }
+  if (!state || typeof state !== "object") return null;
+
+  const deref = (v: any): any =>
+    v && typeof v === "object" && typeof v.__ref === "string" ? state[v.__ref] : v;
+
+  // The main search: a non-sponsored marketplaceListingSearch(...) key,
+  // preferring one that has an edges array.
+  let main: any = null;
+  let mainArgs: any = null;
+  const rootQuery = state.ROOT_QUERY && typeof state.ROOT_QUERY === "object" ? state.ROOT_QUERY : {};
+  for (const [key, value] of Object.entries<any>(rootQuery)) {
+    if (!key.startsWith(SEARCH_PREFIX)) continue;
+    let args: any = null;
+    try { args = JSON.parse(key.slice(SEARCH_PREFIX.length, -1)); } catch { args = null; }
+    if (args?.sponsored === true) continue;
+    const hasEdges = Array.isArray(value?.edges);
+    if (main === null || (hasEdges && !Array.isArray(main?.edges))) {
+      main = value;
+      mainArgs = args;
+    }
+  }
+
+  const listings: RawListing[] = [];
+  const add = (obj: any) => {
+    const l = mapApolloListing(obj, deref);
+    if (l) listings.push(l);
+  };
+  if (Array.isArray(main?.edges)) {
+    for (const edge of main.edges) add(deref(edge?.node));
+  } else {
+    for (const [key, value] of Object.entries<any>(state)) {
+      if (value?.__typename === "ConsumerSummaryListing" || key.startsWith("ConsumerSummaryListing:")) add(value);
+    }
+    if (listings.length === 0) return null;
+  }
+
+  const radius = mainArgs?.filters?.withinRadius?.distance;
+  const postalCode = mainArgs?.filters?.withinRadius?.postalCode;
+  const search: TrueCarSearchInfo = {
+    hasNextPage: typeof main?.pageInfo?.hasNextPage === "boolean" ? main.pageInfo.hasNextPage : null,
+    totalCount: typeof main?.totalCount === "number" ? main.totalCount : null,
+    radius: typeof radius === "number" ? radius : null,
+    postalCode: typeof postalCode === "string" ? postalCode : null,
+    edgeCount: Array.isArray(main?.edges) ? main.edges.length : null,
+  };
+  return { listings, search };
+}
+
+function mapApolloListing(obj: any, deref: (v: any) => any): RawListing | null {
+  if (!obj || typeof obj !== "object") return null;
+  const vehicle = deref(obj.vehicle) ?? {};
+  const vin = String(vehicle.vin ?? "").toUpperCase();
+  if (vin.length !== 17) return null;
+
+  const dealer = deref(obj.dealership) ?? {};
+  const geo = dealer.location?.geolocation ?? {};
+  const city = typeof geo.city === "string" ? geo.city.trim() : "";
+  const st = typeof geo.state === "string" ? geo.state.trim() : "";
+  const dealerLocation = city && st ? `${city}, ${st}` : city || st;
+
+  let imageUrl: string | null = null;
+  const galleryKey = Object.keys(obj).find((k) => k.startsWith("galleryImages"));
+  const edges = galleryKey ? obj[galleryKey]?.edges : null;
+  if (Array.isArray(edges)) {
+    for (const e of edges) {
+      const u = deref(e?.node)?.url;
+      if (typeof u === "string" && u) { imageUrl = u; break; }
+    }
+  }
+
+  const history = deref(obj.conditionHistory) ?? {};
+  const titleStatus = history.isCleanTitle === true ? "clean" : history.isCleanTitle === false ? "branded" : null;
+  const accidents = history.accidentCount;
+  const accidentHistory: RawListing["accidentHistory"] =
+    accidents === 0 ? "clean" : typeof accidents === "number" && accidents > 0 ? "accident" : "unknown";
+
+  return {
+    vin,
+    source: "truecar",
+    url: `https://www.truecar.com/used-cars-for-sale/listing/${vin}/`,
+    price: parseNumber(obj.pricing?.listPrice),
+    mileage: parseNumber(vehicle.mileage),
+    year: parseNumber(vehicle.year),
+    trim: String(deref(vehicle.style)?.trimName ?? ""),
+    exteriorColor: String(vehicle.exteriorColor ?? ""),
+    interiorColor: String(vehicle.interiorColor ?? ""),
+    seatCount: null,
+    dealerName: String(dealer.name ?? ""),
+    dealerLocation,
+    imageUrl,
+    listedDate: null,
+    titleStatus,
+    accidentHistory,
+  };
+}
+
+/** The one-per-run search line, or null when every field is missing. */
+export function searchLine(s: TrueCarSearchInfo): string | null {
+  const params = [
+    s.radius != null ? `radius ${s.radius} mi` : null,
+    s.postalCode != null ? `postal code ${s.postalCode}` : null,
+  ].filter(Boolean).join(", ");
+  const counts = [
+    s.totalCount != null ? `${s.totalCount} total search results` : null,
+    s.edgeCount != null ? `${s.edgeCount} on this page` : null,
+  ].filter(Boolean).join(", ");
+  const groups = [params, counts].filter(Boolean);
+  return groups.length ? `[TrueCar] Search parameters: ${groups.join("; ")}` : null;
+}
+
+export function extractFromHtml(html: string): RawListing[] {
   const $ = cheerio.load(html);
   const listings: RawListing[] = [];
 
@@ -45,6 +183,14 @@ function extractFromHtml(html: string): RawListing[] {
       const candidates: any[] = [];
       const roots = Array.isArray(json) ? json : json["@graph"] ?? [json];
       for (const item of roots) {
+        // Today's shape: CollectionPage -> mainEntity (ItemList) -> itemListElement[].item
+        if (item?.["@type"] === "CollectionPage" && Array.isArray(item.mainEntity?.itemListElement)) {
+          for (const el of item.mainEntity.itemListElement) {
+            const v = el?.item;
+            if (v?.["@type"] === "Vehicle" || v?.["@type"] === "Car") candidates.push(v);
+          }
+          continue;
+        }
         if (item["@type"] === "Vehicle" || item["@type"] === "Car") {
           if (Array.isArray(item.vehicles)) {
             candidates.push(...item.vehicles);
@@ -71,12 +217,16 @@ function extractFromHtml(html: string): RawListing[] {
             ? `https://www.truecar.com${offerUrl}`
             : `https://www.truecar.com/used-cars-for-sale/listing/${vin}/`;
 
+        // The seller is a plain string (the dealer name) or an object with
+        // name and address; the address is read only from an object seller.
+        const seller = item.offers?.seller;
+        const sellerObj = seller && typeof seller === "object" ? seller : null;
         // Address may be a string ("1717 Auto Park Way, City, ST 12345") or object
         let dealerLocation = "";
-        const addr = item.offers?.seller?.address;
+        const addr = sellerObj?.address;
         if (typeof addr === "string") {
           const locMatch = addr.match(/,\s*([A-Za-z\s]+),\s*([A-Z]{2})\b/);
-          dealerLocation = locMatch ? `${locMatch[1].trim()}, ${locMatch[2]}` : "";
+          dealerLocation = locMatch ? `${locMatch[1]!.trim()}, ${locMatch[2]}` : "";
         } else if (addr?.addressLocality) {
           dealerLocation = `${addr.addressLocality}, ${addr.addressRegion ?? ""}`;
         }
@@ -92,7 +242,7 @@ function extractFromHtml(html: string): RawListing[] {
           exteriorColor: item.color ?? "",
           interiorColor: item.vehicleInteriorColor ?? "",
           seatCount: null,
-          dealerName: item.offers?.seller?.name ?? "",
+          dealerName: typeof seller === "string" ? seller : sellerObj?.name ?? "",
           dealerLocation,
           imageUrl: item.image ?? null,
           listedDate: null,
@@ -130,7 +280,7 @@ function extractFromHtml(html: string): RawListing[] {
 
       const title = card.find('[data-test="vehicleCardInfo"], [data-test="vehicleCardTrim"], h2, h3').text().trim();
       const yearMatch = title.match(/(\d{4})/);
-      const year = yearMatch ? parseInt(yearMatch[1], 10) : 0;
+      const year = yearMatch ? parseInt(yearMatch[1]!, 10) : 0;
       // Trim is between the title and mileage info (e.g. "75D", "Long Range Plus")
       const trimMatch = cardText.match(/Model\s*X\s*\n?\s*([^\n·]+?)(?:Used|New|\d[\d,]*\s*mi)/i);
       const trim = trimMatch?.[1]?.trim() ?? "";
@@ -175,6 +325,10 @@ function extractFromHtml(html: string): RawListing[] {
  *   streamed (previously it stopped and reported success).
  * - Stopping at the page cap while pages still bring new cars throws
  *   ScraperIncompleteError.
+ * - Apollo paging: a page that says hasNextPage false ends the loop; a page
+ *   with no listings or no new VINs after the previous page said more were
+ *   left throws ScraperIncompleteError. Pages without Apollo data keep the
+ *   rules above.
  */
 export async function scrapeTrueCar(
   onProgress?: (msg: string) => void,
@@ -184,7 +338,7 @@ export async function scrapeTrueCar(
   const d = { ...realDeps(), ...deps };
   // Bun's TLS fingerprint gets blocked by TrueCar — delegate to Node.js
   if (typeof globalThis.Bun !== "undefined" && !d.inProcess) {
-    return runScraperInNode("truecar", onPartialResults);
+    return runScraperInNode("truecar", onPartialResults, {}, onProgress);
   }
   const log = (msg: string) => {
     console.log(msg);
@@ -194,6 +348,13 @@ export async function scrapeTrueCar(
   const results: RawListing[] = [];
   const seenVins = new Set<string>();
   const maxPages = 20;
+  // Did the previous page's Apollo data say more pages were left? (null: no Apollo data)
+  let prevSaidMore: boolean | null = null;
+  let lastTotal: number | null = null;
+  const incomplete = (pg: number) =>
+    new ScraperIncompleteError(
+      `TrueCar page ${pg} brought no new cars after page ${pg - 1} said more were left: ${results.length} of ${lastTotal ?? "?"} listings`,
+    );
 
   for (let pg = 1; pg <= maxPages; pg++) {
     const url = pg === 1 ? BASE_URL : `${BASE_URL}?page=${pg}`;
@@ -209,9 +370,16 @@ export async function scrapeTrueCar(
     }
 
     const html = await res.text();
-    const pageListings = extractFromHtml(html);
+    const apollo = extractFromApollo(html);
+    const pageListings = apollo ? apollo.listings : extractFromHtml(html);
+    if (apollo?.search.totalCount != null) lastTotal = apollo.search.totalCount;
+    if (pg === 1 && apollo) {
+      const line = searchLine(apollo.search);
+      if (line) log(line);
+    }
 
     if (pageListings.length === 0) {
+      if (prevSaidMore === true) throw incomplete(pg);
       log(`[TrueCar] No listings on page ${pg}, stopping`);
       break;
     }
@@ -230,7 +398,12 @@ export async function scrapeTrueCar(
     log(`[TrueCar] Page ${pg}: ${batch.length} new / ${pageListings.length} total (${results.length} collected)`);
 
     if (batch.length === 0) {
+      if (prevSaidMore === true) throw incomplete(pg);
       log(`[TrueCar] No new listings on page ${pg}, stopping`);
+      break;
+    }
+    if (apollo?.search.hasNextPage === false) {
+      log(`[TrueCar] Page ${pg} says no more pages, stopping`);
       break;
     }
     if (pg === maxPages) {
@@ -239,6 +412,7 @@ export async function scrapeTrueCar(
       );
     }
 
+    prevSaidMore = apollo ? apollo.search.hasNextPage : null;
     await d.sleep(2000 + Math.random() * 1500);
   }
 

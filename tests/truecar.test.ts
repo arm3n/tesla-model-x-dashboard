@@ -1,11 +1,11 @@
-// Phase 4e TrueCar page-loop tests (in-process path). Fake site only; temp DBs; no network.
+// Phase 4e/4g-T TrueCar page-loop and extractor tests (in-process path). Fake site only; temp DBs; no network.
 import { describe, test, expect, beforeEach, afterAll } from "bun:test";
 import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { getDb, closeDb, getScraperLogs } from "../src/db.ts";
 import { refresh, type ScraperDef } from "../scripts/refresh.ts";
-import { scrapeTrueCar, type TrueCarDeps } from "../src/scraper/truecar.ts";
+import { scrapeTrueCar, extractFromApollo, extractFromHtml, searchLine, type TrueCarDeps } from "../src/scraper/truecar.ts";
 import { ScraperIncompleteError } from "../src/scraper/types.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "tmxd-truecar-"));
@@ -79,6 +79,282 @@ describe("scrapeTrueCar page loop", () => {
     const err = await scrapeTrueCar(undefined, undefined, site.deps).catch((e) => e);
     expect(err).toBeInstanceOf(ScraperIncompleteError);
     expect(site.calls).toBe(20);
+  });
+});
+
+// ---- Phase 4g-T: Apollo extractor, CollectionPage JSON-LD, Apollo paging, search line ----
+
+const GALLERY_KEY = 'galleryImages({"galleryImagesCount":1})';
+const DEALERS: Record<string, any> = {
+  "ListingDealership:d1": { __typename: "ListingDealership", name: "Nissan of Orange", location: { geolocation: { city: "Orange", state: "CA", postalCode: "92868" } } },
+  "ListingDealership:d2": { __typename: "ListingDealership", name: "CarMax Rivergate", location: { geolocation: { city: "Madison", state: "TN", postalCode: "37115" } } },
+};
+
+/** A ConsumerSummaryListing shaped like the saved page's (galleryImages key carries its argument). */
+function carObj(i: number, o: { dealer?: string; clean?: boolean | null; accidents?: number | null } = {}) {
+  const history: any = { ownerCount: 1 };
+  if (o.clean !== null) history.isCleanTitle = o.clean ?? true;
+  if (o.accidents !== null) history.accidentCount = o.accidents ?? 0;
+  return {
+    __typename: "ConsumerSummaryListing",
+    [GALLERY_KEY]: { edges: [{ node: { url: `https://listings-prod.tcimg.net/listings/${i}/001.jpg` } }] },
+    pricing: { listPrice: 60000 + i },
+    dealership: { __ref: o.dealer ?? "ListingDealership:d1" },
+    vehicle: { vin: vinAt(i).toLowerCase(), year: 2023, mileage: 1000 + i, exteriorColor: "White", interiorColor: "Beige", style: { trimName: "Plaid" } },
+    conditionHistory: history,
+  };
+}
+
+interface ApolloOpts {
+  ids: number[];
+  /** null: no edges array on the main search; undefined: edges = ids */
+  edges?: number[] | null;
+  noSearch?: boolean;
+  sponsored?: number[];
+  hasNextPage?: boolean;
+  totalCount?: number;
+  radius?: number | null;
+  postalCode?: string | null;
+  distances?: Record<number, number>;
+  cars?: Record<number, any>;
+  jsonLd?: string;
+}
+
+/** A search page whose __NEXT_DATA__ holds an Apollo cache like the saved page's. */
+function apolloHtml(o: ApolloOpts): string {
+  const state: any = { ...DEALERS, ROOT_QUERY: { __typename: "Query" } };
+  for (const i of [...o.ids, ...(o.sponsored ?? [])]) state[`ConsumerSummaryListing:${i}`] = o.cars?.[i] ?? carObj(i);
+  const withinRadius: any = {};
+  if (o.radius !== null) withinRadius.distance = o.radius ?? 75;
+  if (o.postalCode !== null) withinRadius.postalCode = o.postalCode ?? "92037";
+  const args = { dealType: "PURCHASE", filters: { fallbackStrategy: "SIMPLE", withinRadius }, first: 30, offset: 0, sort: "BEST_MATCH" };
+  const edge = (i: number) => ({ distance: o.distances?.[i] ?? 10.5, node: { __ref: `ConsumerSummaryListing:${i}` } });
+  if (!o.noSearch) {
+    const main: any = { pageInfo: { hasNextPage: o.hasNextPage ?? false, endCursor: "c" } };
+    if (o.totalCount !== undefined) main.totalCount = o.totalCount;
+    if (o.edges !== null) main.edges = (o.edges ?? o.ids).map(edge);
+    state.ROOT_QUERY[`marketplaceListingSearch(${JSON.stringify(args)})`] = main;
+  }
+  if (o.sponsored) {
+    const sArgs = { dealType: "PURCHASE", filters: {}, first: 3, offset: 0, sponsored: true };
+    state.ROOT_QUERY[`marketplaceListingSearch(${JSON.stringify(sArgs)})`] = { totalCount: o.sponsored.length, pageInfo: { hasNextPage: false }, edges: o.sponsored.map(edge) };
+  }
+  const next = JSON.stringify({ props: { pageProps: { __APOLLO_STATE__: state } } });
+  const ld = o.jsonLd ? `<script type="application/ld+json">${o.jsonLd}</script>` : "";
+  return `<html><head>${ld}</head><body><script id="__NEXT_DATA__" type="application/json">${next}</script></body></html>`;
+}
+
+/** Fake site serving fixed HTML per page; pages past the list are empty HTML. */
+function htmlSite(pages: string[]) {
+  let calls = 0;
+  const fetch: TrueCarDeps["fetch"] = async (url) => {
+    calls++;
+    const page = Number(new URL(url).searchParams.get("page") ?? "1");
+    return new Response(pages[page - 1] ?? "<html><body></body></html>", { status: 200 });
+  };
+  return { get calls() { return calls; }, deps: { fetch, sleep: async () => {}, inProcess: true } as TrueCarDeps };
+}
+
+const run = async (pages: string[]) => {
+  const site = htmlSite(pages);
+  const progress: string[] = [];
+  const streamed: string[] = [];
+  let error: unknown = null;
+  let cars: Awaited<ReturnType<typeof scrapeTrueCar>> = [];
+  try {
+    cars = await scrapeTrueCar((m) => progress.push(m), (b) => streamed.push(...b.map((x) => x.vin)), site.deps);
+  } catch (e) { error = e; }
+  return { cars, error, progress, streamed, calls: site.calls };
+};
+
+/** CollectionPage JSON-LD; items copied from the saved page (string sellers). */
+const COLLECTION_LD = JSON.stringify({
+  "@context": "https://schema.org",
+  "@graph": [
+    { "@type": "Vehicle", name: "Tesla Model X" },
+    { "@type": "CollectionPage", "@context": "https://schema.org", mainEntity: { "@type": "ItemList", itemListElement: [
+      { "@type": "ListItem", position: 1, item: { "@context": "https://schema.org", "@type": "Vehicle", name: "2023 Tesla Model X Plaid", model: "Model X", vehicleConfiguration: "Plaid", vehicleModelDate: "2023", image: "https://listings-prod.tcimg.net/listings/477122/17/38/7SAXCBE68PF373817/001_2026100808.jpg", mileageFromOdometer: { "@type": "QuantitativeValue", value: 36433 }, vehicleInteriorColor: "Black", color: "Gray", offers: { "@type": "Offer", price: "68488.00", priceCurrency: "USD", sku: "7SAXCBE68PF373817", url: "https://www.truecar.com/used-cars-for-sale/listing/7SAXCBE68PF373817/", seller: "Mercedes-Benz of Laguna Niguel - Murgado" }, vehicleIdentificationNumber: "7SAXCBE68PF373817", itemCondition: "UsedCondition" } },
+      { "@type": "ListItem", position: 2, item: { "@context": "https://schema.org", "@type": "Vehicle", name: "2024 Tesla Model X Long Range", model: "Model X", vehicleConfiguration: "Long Range", vehicleModelDate: "2024", image: "https://listings-prod.tcimg.net/listings/5930/77/78/7SAXCDE5XRF437877/001_2026112709.jpg", mileageFromOdometer: { "@type": "QuantitativeValue", value: 75889 }, vehicleInteriorColor: "Black", color: "Black", offers: { "@type": "Offer", price: "59235.00", priceCurrency: "USD", sku: "7SAXCDE5XRF437877", url: "https://www.truecar.com/used-cars-for-sale/listing/7SAXCDE5XRF437877/", seller: "Courtesy Chevrolet Center" }, vehicleIdentificationNumber: "7SAXCDE5XRF437877", itemCondition: "UsedCondition" } },
+    ] } },
+    { "@type": "BreadcrumbList", itemListElement: [] },
+  ],
+});
+const ldPage = (ld: string) => `<html><head><script type="application/ld+json">${ld}</script></head><body></body></html>`;
+
+describe("TrueCar Apollo extractor", () => {
+  test("main search edges in order: sponsored-only listing left out, distant car kept, fields exact", async () => {
+    const html = apolloHtml({
+      ids: [1, 2, 3], sponsored: [9], totalCount: 3, distances: { 2: 1747.98 },
+      cars: { 2: carObj(2, { dealer: "ListingDealership:d2" }) },
+    });
+    const r = await run([html]);
+    expect(r.error).toBeNull();
+    expect(r.cars.map((c) => c.vin)).toEqual([vinAt(1), vinAt(2), vinAt(3)]);
+    expect(r.cars[0]).toEqual({
+      vin: vinAt(1), source: "truecar", url: `https://www.truecar.com/used-cars-for-sale/listing/${vinAt(1)}/`,
+      price: 60001, mileage: 1001, year: 2023, trim: "Plaid", exteriorColor: "White", interiorColor: "Beige", seatCount: null,
+      dealerName: "Nissan of Orange", dealerLocation: "Orange, CA", imageUrl: "https://listings-prod.tcimg.net/listings/1/001.jpg",
+      listedDate: null, titleStatus: "clean", accidentHistory: "clean",
+    });
+    expect(r.cars[1]!.dealerName).toBe("CarMax Rivergate");
+    expect(r.cars[1]!.dealerLocation).toBe("Madison, TN");
+    expect(r.calls).toBe(1);
+  });
+
+  test("edges: [] means zero cars: no cache listing and no JSON-LD fallback", async () => {
+    const html = apolloHtml({ ids: [], sponsored: [9], totalCount: 0, jsonLd: COLLECTION_LD });
+    expect(extractFromApollo(html)).toEqual({
+      listings: [], search: { hasNextPage: false, totalCount: 0, radius: 75, postalCode: "92037", edgeCount: 0 },
+    });
+    const r = await run([html]);
+    expect(r.error).toBeNull();
+    expect(r.cars.length).toBe(0);
+    expect(r.calls).toBe(1);
+  });
+
+  test("no main search with edges: every ConsumerSummaryListing in the cache is used", async () => {
+    const r = await run([apolloHtml({ ids: [1, 2], noSearch: true })]);
+    expect(r.cars.map((c) => c.vin).sort()).toEqual([vinAt(1), vinAt(2)]);
+  });
+
+  test("an Apollo cache with no search and no listings falls back to JSON-LD", async () => {
+    const r = await run([apolloHtml({ ids: [], noSearch: true, jsonLd: COLLECTION_LD })]);
+    expect(r.cars.map((c) => c.vin)).toEqual(["7SAXCBE68PF373817", "7SAXCDE5XRF437877"]);
+  });
+
+  test("title and accident mapping", () => {
+    const cars = {
+      1: carObj(1, { clean: true, accidents: 0 }),
+      2: carObj(2, { clean: false, accidents: 2 }),
+      3: carObj(3, { clean: null, accidents: null }),
+    };
+    const l = extractFromApollo(apolloHtml({ ids: [1, 2, 3], cars }))!.listings;
+    expect(l.map((c) => [c.titleStatus, c.accidentHistory])).toEqual([
+      ["clean", "clean"], ["branded", "accident"], [null, "unknown"],
+    ]);
+  });
+});
+
+describe("TrueCar JSON-LD parser", () => {
+  test("CollectionPage with string sellers (saved page shape): exact colors and dealer names", async () => {
+    const r = await run([ldPage(COLLECTION_LD)]);
+    expect(r.cars.map((c) => [c.vin, c.exteriorColor, c.interiorColor, c.dealerName, c.dealerLocation, c.price, c.year, c.trim])).toEqual([
+      ["7SAXCBE68PF373817", "Gray", "Black", "Mercedes-Benz of Laguna Niguel - Murgado", "", 68488, 2023, "Plaid"],
+      ["7SAXCDE5XRF437877", "Black", "Black", "Courtesy Chevrolet Center", "", 59235, 2024, "Long Range"],
+    ]);
+  });
+
+  test("an object seller gives its name and the address's City, ST", () => {
+    const ld = JSON.stringify({ "@type": "Vehicle", vehicles: [{
+      vehicleIdentificationNumber: vinAt(5), color: "Blue",
+      offers: { price: "70000", seller: { name: "Tesla Fremont", address: { addressLocality: "Fremont", addressRegion: "CA" } } },
+    }] });
+    const l = extractFromHtml(ldPage(ld));
+    expect(l.map((c) => [c.dealerName, c.dealerLocation, c.exteriorColor])).toEqual([["Tesla Fremont", "Fremont, CA", "Blue"]]);
+  });
+
+  test("broken __NEXT_DATA__ JSON gives the same JSON-LD result, no throw", async () => {
+    const broken = `<html><head><script type="application/ld+json">${COLLECTION_LD}</script></head><body><script id="__NEXT_DATA__" type="application/json">{"props": {</script></body></html>`;
+    expect(extractFromApollo(broken)).toBeNull();
+    const a = await run([broken]);
+    const b = await run([ldPage(COLLECTION_LD)]);
+    expect(a.error).toBeNull();
+    expect(a.cars).toEqual(b.cars);
+    expect(a.cars.length).toBe(2);
+  });
+});
+
+describe("TrueCar Apollo paging", () => {
+  const ids = (from: number, n: number) => Array.from({ length: n }, (_, k) => from + k);
+
+  test("hasNextPage false: one fetch", async () => {
+    const r = await run([apolloHtml({ ids: ids(0, 3), hasNextPage: false }), apolloHtml({ ids: ids(10, 3) })]);
+    expect(r.error).toBeNull();
+    expect(r.calls).toBe(1);
+    expect(r.cars.length).toBe(3);
+  });
+
+  test("hasNextPage true, then the same page again: ScraperIncompleteError after page 1 was streamed", async () => {
+    const p1 = apolloHtml({ ids: ids(0, 3), hasNextPage: true, totalCount: 45 });
+    const r = await run([p1, p1]);
+    expect(r.error).toBeInstanceOf(ScraperIncompleteError);
+    expect(String((r.error as Error).message)).toBe(
+      "TrueCar page 2 brought no new cars after page 1 said more were left: 3 of 45 listings");
+    expect(r.streamed.length).toBe(3);
+  });
+
+  test("hasNextPage true, then page 2 with the same cars and hasNextPage false: still incomplete", async () => {
+    const r = await run([
+      apolloHtml({ ids: ids(0, 3), hasNextPage: true, totalCount: 45 }),
+      apolloHtml({ ids: ids(0, 3), hasNextPage: false, totalCount: 45 }),
+    ]);
+    expect(r.error).toBeInstanceOf(ScraperIncompleteError);
+    expect(r.streamed.length).toBe(3);
+  });
+
+  test("hasNextPage true, then an empty page: ScraperIncompleteError", async () => {
+    const p1 = apolloHtml({ ids: ids(0, 3), hasNextPage: true });
+    const empty = await run([p1, "<html><body></body></html>"]);
+    expect(empty.error).toBeInstanceOf(ScraperIncompleteError);
+    expect(String((empty.error as Error).message)).toContain("3 of ? listings");
+    expect(empty.streamed.length).toBe(3);
+    const emptyApollo = await run([p1, apolloHtml({ ids: [], hasNextPage: false, totalCount: 3 })]);
+    expect(emptyApollo.error).toBeInstanceOf(ScraperIncompleteError);
+  });
+
+  test("hasNextPage true, then a real page 2 with hasNextPage false: both kept, no third fetch", async () => {
+    const r = await run([
+      apolloHtml({ ids: ids(0, 30), hasNextPage: true, totalCount: 33 }),
+      apolloHtml({ ids: ids(30, 3), hasNextPage: false, totalCount: 33 }),
+    ]);
+    expect(r.error).toBeNull();
+    expect(r.cars.length).toBe(33);
+    expect(r.calls).toBe(2);
+  });
+
+  test("the flag does not carry over a page without Apollo data", async () => {
+    const r = await run([
+      apolloHtml({ ids: ids(0, 3), hasNextPage: true }),
+      pageHtml(100, 4),
+      "<html><body></body></html>",
+    ]);
+    expect(r.error).toBeNull();
+    expect(r.cars.length).toBe(7);
+    expect(r.calls).toBe(3);
+  });
+
+  test("20 pages where page 20 says hasNextPage false: 20 fetches, no cap error", async () => {
+    const pages = Array.from({ length: 20 }, (_, p) => apolloHtml({ ids: ids(p * 5, 5), hasNextPage: p < 19 }));
+    const r = await run(pages);
+    expect(r.error).toBeNull();
+    expect(r.calls).toBe(20);
+    expect(r.cars.length).toBe(100);
+  });
+});
+
+describe("TrueCar search line", () => {
+  test("logged once from page 1 with parameters and counts", async () => {
+    const r = await run([
+      apolloHtml({ ids: Array.from({ length: 30 }, (_, k) => k), hasNextPage: true, totalCount: 45 }),
+      apolloHtml({ ids: Array.from({ length: 15 }, (_, k) => 30 + k), hasNextPage: false, totalCount: 45 }),
+    ]);
+    const lines = r.progress.filter((m) => m.includes("Search parameters"));
+    expect(lines).toEqual(["[TrueCar] Search parameters: radius 75 mi, postal code 92037; 45 total search results, 30 on this page"]);
+  });
+
+  test("a missing radius is left out", async () => {
+    const r = await run([apolloHtml({ ids: [1], radius: null, totalCount: 1 })]);
+    expect(r.progress).toContain("[TrueCar] Search parameters: postal code 92037; 1 total search results, 1 on this page");
+  });
+
+  test("a zero-result search still logs its counts before stopping", async () => {
+    const r = await run([apolloHtml({ ids: [], totalCount: 0 })]);
+    expect(r.progress).toContain("[TrueCar] Search parameters: radius 75 mi, postal code 92037; 0 total search results, 0 on this page");
+    expect(r.cars.length).toBe(0);
+  });
+
+  test("searchLine: all fields missing gives no line", () => {
+    expect(searchLine({ hasNextPage: null, totalCount: null, radius: null, postalCode: null, edgeCount: null })).toBeNull();
   });
 });
 
