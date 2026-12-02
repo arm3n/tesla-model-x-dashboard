@@ -347,6 +347,7 @@ describe("cars-com-fetch.py", () => {
   test("a card-VIN copy of an already-emitted car settles a URL a VIN-less card had queued: one car, no detail", async () => {
     const r = await run("cars", { cards: [[cd(1, 1), cd(2, null), cd(2, 1, "?sid=x")]] });
     expectHealthy(r);
+    expect(r.stderr).toMatch(/\[Cars\.com\] page 1: .*distinct links 3, new cars 1,/);
     expect(vinsOf(r)).toEqual(["7SAXCBE60PF000001"]);
     noDetails(r);
   });
@@ -431,6 +432,9 @@ describe("cars-com-fetch.py", () => {
     expect(dupDetail.stderr).toContain("Done — 1 listings with VINs (1 total)");
     const capped = await run("cars", { search: [50, 15] });
     expect(capped.stderr).toContain("Done — 60 listings with VINs (65 total)");
+    // failed and VIN-less detail pages stay counted as listings without VINs
+    const failed = await run("cars", { search: [6], details: { "1": "error", "3": "no_vin" } });
+    expect(failed.stderr).toContain("Done — 4 listings with VINs (6 total)");
   });
 
   test("diagnostics: a card that settles an earlier queued URL is not a new car, and cannot hide one", async () => {
@@ -442,6 +446,11 @@ describe("cars-com-fetch.py", () => {
     const without = await run("cars", { cards: [p1, [cd(99, 1)]] });
     expect(without.stderr).toMatch(/\[Cars\.com\] page 2: links after scroll 1, distinct links 1, new cars 0,/);
     expect(without.cars.length).toBe(19);
+    // the queued URL resolved by its own new VIN on page 2: already counted on page 1
+    const own = await run("cars", { cards: [p1, [cd(99, 99)]] });
+    expect(own.stderr).toMatch(/\[Cars\.com\] page 2: links after scroll 1, distinct links 1, new cars 0,/);
+    expect(own.cars.length).toBe(20);
+    expect(own.stderr).toContain("Fetching 0 detail pages");
   });
 
   test("diagnostics: an empty later page still logs its line, and the run stops as before", async () => {

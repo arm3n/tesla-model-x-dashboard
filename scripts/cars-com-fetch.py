@@ -409,15 +409,17 @@ async def _run(browser):
 
     def take_page(page_items):
         """Dedup one page's items; stream its new card-VIN cars. Returns the
-        number of cars first seen on this page (emitted or queued); a card
-        that settles a URL queued earlier is not a new car."""
+        number of cars first seen on this page: cars emitted here whose URL
+        was not already queued before this page, plus URLs this page left
+        queued. A card that settles a URL queued earlier is not a new car."""
+        queued_before = set(queued)
         added = 0
         new = []
         for it in page_items:
             url = it["url"]
             v = (it.get("vin") or "").upper()
             if len(v) == 17:
-                was_queued = queued.pop(url, None) is not None
+                queued.pop(url, None)
                 known_urls.add(url)
                 if v in emitted_vins:
                     continue
@@ -425,14 +427,14 @@ async def _run(browser):
                 emitted_vins.add(v)
                 results.append(it)
                 new.append(it)
-                if not was_queued:
+                if url not in queued_before:
                     added += 1
             else:
                 if url in known_urls:
                     continue
                 known_urls.add(url)
                 queued[url] = it
-                added += 1
+        added += len(set(queued) - queued_before)
         if new:
             print("__CARSCOM_PAGE_RESULTS__" + json.dumps(new) + "__END_PAGE__")
             sys.stdout.flush()
