@@ -146,6 +146,7 @@ describe("cars-com-fetch.py snippets in real Chromium", () => {
   const P4 = "https://www.cars.com/vehicledetail/4c7ea014-0000-4000-8000-000000000004/";
   const P5 = "https://www.cars.com/vehicledetail/5d8fb125-0000-4000-8000-000000000005/";
   const P6 = "/vehicledetail/6e90c236-0000-4000-8000-000000000006/";
+  const P7 = "https://www.cars.com/vehicledetail/7fa1d347-0000-4000-8000-000000000007/";
   const V1 = "7SAXCBE67PF404037";
 
   const doc = (body: string, head = "") => `<!doctype html><html><head><title>Cars.com</title>${head}</head><body>${body}</body></html>`;
@@ -160,7 +161,9 @@ describe("cars-com-fetch.py snippets in real Chromium", () => {
     + `</fuse-card>`;
   const seller = { state: "IL", zip: "60527", city: "Willowbrook", customerId: "1", dealerName: "Highline Auto Sales" };
   const json1 = { vin: V1.toLowerCase(), listingId: "a1", year: "2023", price: "73372", mileage: "39343", trim: "Plaid", exteriorColor: "gray", primaryThumbnail: "https://platform.cstatic-images.com/in/thumb1.jpg", seller };
-  const dealerLines = ["$73,372", "39,343 mi.", "Est. $1,348/mo", "Used 2023 Tesla Model X Plaid", "Highline Auto Sales 4.6", "Willowbrook, IL (1,715 mi)", "Check Availability"];
+  // The card text deliberately differs from the JSON, so a value the JSON gives
+  // cannot come from the text fallback.
+  const dealerLines = ["$80,000", "11,111 mi.", "Est. $1,348/mo", "Used 2021 Tesla Model X Long Range", "Other Motors 4.6", "Springfield, MO (1,715 mi)", "Check Availability"];
   const q1 = "?attribution_type=p_one&amp;sid=111";
   const q2 = "?attribution_type=sponsored&amp;sid=222";
   const article = `<fuse-card class="orientation-card"><div>How to buy a used car</div></fuse-card>`;
@@ -171,16 +174,19 @@ describe("cars-com-fetch.py snippets in real Chromium", () => {
     + card(details(json1), [P1 + q1, P1 + q1], dealerLines)
     // sponsored copy of the same car: same path, different query string
     + card(details(json1), [P1 + q2], dealerLines)
-    // a JSON price of "0" falls back to the card text; decimal mileage string
-    + card(details({ ...json1, vin: "7SAXCBE60PF000003", price: "0", mileage: "41000.00", year: "2024" }), [P3 + "?sid=3"],
-      ["$65,000", "41,000 mi.", "Used 2024 Tesla Model X Plaid", "Highline Auto Sales 4.6", "Willowbrook, IL (1,715 mi)"])
-    // decimal price string
-    + card(details({ ...json1, vin: "7SAXCBE60PF000004", price: "73372.00" }), [P4], dealerLines)
+    // a JSON price of "0" falls back to the card text; decimal mileage string rounds down
+    + card(details({ ...json1, vin: "7SAXCBE60PF000003", price: "0", mileage: "41000.40", year: "2024" }), [P3 + "?sid=3"],
+      ["$65,000", "12,345 mi.", "Used 2021 Tesla Model X Plaid", "Other Motors 4.6", "Springfield, MO (1,715 mi)"])
+    // decimal price string rounds up
+    + card(details({ ...json1, vin: "7SAXCBE60PF000004", price: "73372.60" }), [P4], dealerLines)
     // private seller: no dealerName/city/state; name and town on separate lines
     + card(details({ vin: "7SAXCBE60PF000005", year: "2022", price: "58000", mileage: "52000", trim: "Long Range", exteriorColor: null, seller: { zip: "60068", sellerId: "s9" } }), [P5],
       ["$58,000", "52,000 mi.", "Used 2022 Tesla Model X Long Range", "Private seller: Ilir", "Park Ridge, IL (1,723 mi)"])
     // malformed JSON: everything from the card text; relative href
-    + card("{not json", [P6], ["$55,500", "22,100 mi.", "Used 2022 Tesla Model X Long Range", "Austin, TX (900 mi)"]),
+    + card("{not json", [P6], ["$55,500", "22,100 mi.", "Used 2022 Tesla Model X Long Range", "Austin, TX (900 mi)"])
+    // seller city without state: location comes from the card text
+    + card(details({ vin: "7SAXCBE60PF000007", year: "2025", price: "61000", mileage: "9000", trim: "Plaid", seller: { city: "Miami", dealerName: "Sunshine Motors" } }), [P7],
+      ["$61,000", "9,000 mi.", "Used 2025 Tesla Model X Plaid", "Sunshine Motors", "Tampa, FL (50 mi)"]),
   );
   const metaScript = `<script type="application/json" id="CarsWeb.SearchController.index">${JSON.stringify({ srp_results: { metadata: { page: 1, page_size: 24, total_pages: 2, total_listings: 28 } } })}</script>`;
   const activity = (vin: string) => `<script type="application/json" id="initial-activity-data">${JSON.stringify({ vin, interior_color: "Black", exterior_color: "gray", dealer_name: "Highline Auto Sales", page_type: "vehicle_details" })}</script>`;
@@ -239,7 +245,7 @@ describe("cars-com-fetch.py snippets in real Chromium", () => {
 
   test("EXTRACT_SEARCH_JS returns one item per vehicledetail link, in page order", () => {
     const items = parsed("search");
-    expect(items.map((i: any) => i.url)).toEqual([P1, P1, P1, P3, P4, P5, "https://www.cars.com" + P6]);
+    expect(items.map((i: any) => i.url)).toEqual([P1, P1, P1, P3, P4, P5, "https://www.cars.com" + P6, P7]);
   });
   test("EXTRACT_SEARCH_JS reads the card JSON: numbers from strings, VIN upper-cased, dealer, City ST, color, thumbnail", () => {
     const a = parsed("search")[0];
@@ -266,7 +272,13 @@ describe("cars-com-fetch.py snippets in real Chromium", () => {
     expect(items[3].price).toBe(65000);
     expect(items[3].mileage).toBe(41000);
     expect(items[3].year).toBe(2024);
-    expect(items[4].price).toBe(73372);
+    expect(items[4].price).toBe(73373);
+  });
+  test("EXTRACT_SEARCH_JS: a seller city without a state uses the card text's town", () => {
+    const s = parsed("search")[7];
+    expect(s.location).toBe("Tampa, FL");
+    expect(s.dealer).toBe("Sunshine Motors");
+    expect(s.year).toBe(2025);
   });
   test("EXTRACT_SEARCH_JS: a private-seller card gives the one-line town and no dealer", () => {
     const p = parsed("search")[5];

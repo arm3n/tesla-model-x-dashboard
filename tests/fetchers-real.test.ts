@@ -92,7 +92,7 @@ class Page:
             if "links.length" in expr:
                 return pages[n - 1] if n <= len(pages) else 0
             if "total-filter-count" in expr:
-                return 0
+                return S.get("total_count", 0)
             if "SearchController" in expr:
                 return S["meta"] if "meta" in S else None
             if n > len(pages):
@@ -420,6 +420,60 @@ describe("cars-com-fetch.py", () => {
     expectHealthy(r);
     expect(r.stderr).toContain(
       "[Cars.com] page 1: links before scroll 23, links after scroll 23, distinct links 23, new cars 22, metadata page 1, total_pages 2, total_listings 28");
+  });
+
+  test("the Done total counts each car once after detail pages", async () => {
+    const all = await run("cars", { search: [6] });
+    expect(all.stderr).toContain("Done — 6 listings with VINs (6 total)");
+    const mixed = await run("cars", { cards: [[cd(5, 5), cd(600, null)]] });
+    expect(mixed.stderr).toContain("Done — 2 listings with VINs (2 total)");
+    const dupDetail = await run("cars", { cards: [[cd(5, 5), cd(600, null)]], detail_vins: { "600": 5 } });
+    expect(dupDetail.stderr).toContain("Done — 1 listings with VINs (1 total)");
+    const capped = await run("cars", { search: [50, 15] });
+    expect(capped.stderr).toContain("Done — 60 listings with VINs (65 total)");
+  });
+
+  test("diagnostics: a card that settles an earlier queued URL is not a new car, and cannot hide one", async () => {
+    const p1 = [...cardPage(0, 19), cd(99, null)];
+    const withNew = await run("cars", { cards: [p1, [cd(99, 1), cd(200, 200)]] });
+    expectHealthy(withNew);
+    expect(withNew.stderr).toMatch(/\[Cars\.com\] page 2: links after scroll 2, distinct links 2, new cars 1,/);
+    expect(withNew.cars.length).toBe(20);
+    const without = await run("cars", { cards: [p1, [cd(99, 1)]] });
+    expect(without.stderr).toMatch(/\[Cars\.com\] page 2: links after scroll 1, distinct links 1, new cars 0,/);
+    expect(without.cars.length).toBe(19);
+  });
+
+  test("diagnostics: an empty later page still logs its line, and the run stops as before", async () => {
+    const meta = JSON.stringify({ page: 2, total_pages: 2, total_listings: 24 });
+    const r = await run("cars", { cards: [cardPage(0, 24), []], meta });
+    expectHealthy(r);
+    expect(r.cars.length).toBe(24);
+    expect(r.stderr).toContain("Page 2: 0 results, stopping");
+    expect(r.stderr).toContain(
+      "[Cars.com] page 2: links after scroll 0, distinct links 0, new cars 0, metadata page 2, total_pages 2, total_listings 24");
+    expect(r.stderr).not.toContain("Loading page 3");
+  });
+
+  test("a known total counts distinct cars: 24 links of 22 cars with total 22 stops, with total 24 reads on", async () => {
+    const p1 = [...cardPage(0, 22), cd(100, 3, "?sid=s1"), cd(101, 7, "?sid=s2")];
+    const stop = await run("cars", { cards: [p1, cardPage(50, 5)], total_count: 22 });
+    expectHealthy(stop);
+    expect(stop.stderr).toContain("Collected 22 >= 22 reported, stopping");
+    expect(stop.stderr).not.toContain("Loading page 2");
+    const more = await run("cars", { cards: [p1, cardPage(50, 5)], total_count: 24 });
+    expectHealthy(more);
+    expect(more.stderr).toContain("Loading page 2");
+    expect(more.cars.length).toBe(27);
+  });
+
+  test("a non-number total from the page counts as unknown", async () => {
+    for (const total_count of ["30", true, { n: 30 }]) {
+      const r = await run("cars", { cards: [cardPage(0, 3)], total_count });
+      expectHealthy(r);
+      expect(r.stderr).not.toContain("Page reports");
+      expect(r.cars.length).toBe(3);
+    }
   });
 
   test("diagnostics: a non-string, non-dict or missing metadata answer logs n/a and the run is unaffected", async () => {

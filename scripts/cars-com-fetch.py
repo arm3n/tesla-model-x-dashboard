@@ -409,14 +409,15 @@ async def _run(browser):
 
     def take_page(page_items):
         """Dedup one page's items; stream its new card-VIN cars. Returns the
-        number of new distinct cars (emitted or queued) on this page."""
-        before = collected()
+        number of cars first seen on this page (emitted or queued); a card
+        that settles a URL queued earlier is not a new car."""
+        added = 0
         new = []
         for it in page_items:
             url = it["url"]
             v = (it.get("vin") or "").upper()
             if len(v) == 17:
-                queued.pop(url, None)
+                was_queued = queued.pop(url, None) is not None
                 known_urls.add(url)
                 if v in emitted_vins:
                     continue
@@ -424,15 +425,18 @@ async def _run(browser):
                 emitted_vins.add(v)
                 results.append(it)
                 new.append(it)
+                if not was_queued:
+                    added += 1
             else:
                 if url in known_urls:
                     continue
                 known_urls.add(url)
                 queued[url] = it
+                added += 1
         if new:
             print("__CARSCOM_PAGE_RESULTS__" + json.dumps(new) + "__END_PAGE__")
             sys.stdout.flush()
-        return collected() - before
+        return added
 
     # --- Page 1 ---
     print(f"[Cars.com] Loading search page 1...", file=sys.stderr)
@@ -543,6 +547,7 @@ async def _run(browser):
             break
         if page_link_count(items) == 0:
             print(f"[Cars.com] Page {page_num}: 0 results, stopping", file=sys.stderr)
+            await log_page_diag(page, page_num, items, 0)
             break
 
         new_cars = take_page(items)
@@ -582,6 +587,9 @@ async def _run(browser):
         item = unique_items[i]
 
         status, detail = await fetch_detail_vin(browser, item["url"], i + 1, detail_limit)
+        if status == "ok":
+            # Resolved: the car now counts through emitted_vins (or is a duplicate).
+            queued.pop(item["url"], None)
         if status == "ok" and str(detail["vin"]).upper() in emitted_vins:
             # This car was already emitted under another URL: keep one copy.
             ok_count += 1
