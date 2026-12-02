@@ -56,58 +56,105 @@ SEARCH_URL = (
     f"&year_min={YEAR_MIN}&year_max={YEAR_MAX}"
 )
 
-# JS to extract listing data from search result cards
+# JS to extract listing data from search result cards. One item per
+# vehicledetail link, in page order: `url` is the link without its query string
+# (sponsored and standard copies of a car differ only there), `fullUrl` keeps it.
+# No dedup here: _run dedups cars by VIN/URL and counts distinct fullUrls per page
+# for the stop rules. Each card is a <fuse-card data-vehicle-details="{json}">
+# whose JSON carries vin, year/price/mileage (as strings), trim, exteriorColor,
+# primaryThumbnail and seller{dealerName, city, state}; the card text is the
+# fallback for anything missing.
 EXTRACT_SEARCH_JS = r"""
 (() => {
     const listings = [];
-    // Cars.com uses vehicle-card custom elements or div.vehicle-card
-    const cards = document.querySelectorAll(
-        'div.vehicle-card, vehicle-card, [class*="vehicle-card"], a[href*="vehicledetail"]'
-    );
+    // Numbers: the rule of toNumber in rules.ts; null unless a positive finite number.
+    const num = (v) => {
+        if (v === null || v === undefined) return null;
+        const n = Math.round(parseFloat(String(v).replace(/[$,\s]/g, '')));
+        return Number.isFinite(n) && n > 0 ? n : null;
+    };
+    const str = (v) => (typeof v === 'string' ? v : '');
 
-    // Track seen URLs to dedup
-    const seen = new Set();
-
-    // Also try getting links directly
     const links = document.querySelectorAll('a[href*="vehicledetail"]');
     for (const link of links) {
         const href = link.getAttribute('href') || '';
         if (!href.includes('vehicledetail')) continue;
         const fullUrl = href.startsWith('http') ? href : 'https://www.cars.com' + href;
-        if (seen.has(fullUrl)) continue;
-        seen.add(fullUrl);
+        const url = fullUrl.split(/[?#]/)[0];
 
         // Walk up to find the card container
-        let card = link.closest('[class*="vehicle-card"], .shop-srp-listings__listing, div.vehicle-card');
+        let card = link.closest('[data-vehicle-details], fuse-card, [class*="vehicle-card"], .shop-srp-listings__listing');
         if (!card) card = link.parentElement?.parentElement || link;
         const text = card.innerText || card.textContent || '';
 
+        let d = null;
+        const raw = card.getAttribute && card.getAttribute('data-vehicle-details');
+        if (raw) {
+            try {
+                const parsed = JSON.parse(raw);
+                if (parsed && typeof parsed === 'object') d = parsed;
+            } catch {}
+        }
+        const seller = (d && d.seller && typeof d.seller === 'object') ? d.seller : {};
+
+        // Text fallbacks (the card's own text)
         const priceMatch = text.match(/\$([0-9,]+)/);
         const mileageMatch = text.match(/([\d,]+)\s*mi/);
         const yearMatch = text.match(/(20\d\d)\s+Tesla\s+Model\s+X/i);
         const trimMatch = text.match(/Model\s+X\s+(.*?)(?:\n|$)/i);
+        // One line only, so a dealer line and a location line are never joined.
+        const locMatch = text.match(/^[ \t]*([A-Za-z][A-Za-z .'-]*,[ \t]*[A-Z]{2})\b/m);
+        const textPrice = priceMatch ? parseInt(priceMatch[1].replace(/,/g, ''), 10) || 0 : 0;
+        const textMileage = mileageMatch ? parseInt(mileageMatch[1].replace(/,/g, ''), 10) || 0 : 0;
+        const textYear = yearMatch ? parseInt(yearMatch[1], 10) || 0 : 0;
 
         // Image
         const img = card.querySelector('img');
-        const imageUrl = img ? (img.src || img.getAttribute('data-src') || '') : '';
+        const imgUrl = img ? (img.src || img.getAttribute('data-src') || '') : '';
 
-        // Dealer and location
+        // Dealer
         const dealerEl = card.querySelector('[class*="dealer-name"], .dealer-name');
-        const dealer = dealerEl ? dealerEl.textContent.trim() : '';
-        const locMatch = text.match(/([A-Za-z\s]+,\s*[A-Z]{2})/);
+        const textDealer = dealerEl ? dealerEl.textContent.trim() : '';
 
-        listings.push({
-            url: fullUrl,
-            price: priceMatch ? parseInt(priceMatch[1].replace(/,/g, ''), 10) : 0,
-            mileage: mileageMatch ? parseInt(mileageMatch[1].replace(/,/g, ''), 10) : 0,
-            year: yearMatch ? parseInt(yearMatch[1], 10) : 0,
-            trim: trimMatch ? trimMatch[1].trim() : '',
-            dealer: dealer,
-            location: locMatch ? locMatch[1].trim() : '',
-            imageUrl: imageUrl || null,
-        });
+        let vin = d ? str(d.vin).trim().toUpperCase() : '';
+        if (vin.length !== 17) vin = '';
+        const city = str(seller.city).trim();
+        const state = str(seller.state).trim();
+
+        const item = {
+            url: url,
+            fullUrl: fullUrl,
+            price: (d && num(d.price)) || textPrice,
+            mileage: (d && num(d.mileage)) || textMileage,
+            year: (d && num(d.year)) || textYear,
+            trim: (d && str(d.trim).trim()) || (trimMatch ? trimMatch[1].trim() : ''),
+            dealer: str(seller.dealerName).trim() || textDealer,
+            location: (city && state) ? city + ', ' + state : (locMatch ? locMatch[1].trim() : ''),
+            imageUrl: (d && str(d.primaryThumbnail)) || imgUrl || null,
+        };
+        if (d && str(d.exteriorColor)) item.exteriorColor = str(d.exteriorColor);
+        if (vin) item.vin = vin;
+        listings.push(item);
     }
     return JSON.stringify(listings);
+})()
+"""
+
+# JS (log only) for the search page's own paging metadata, as a JSON string:
+# {page, total_pages, total_listings}, each null when absent.
+SEARCH_META_JS = r"""
+(() => {
+    const out = {page: null, total_pages: null, total_listings: null};
+    try {
+        const el = document.getElementById('CarsWeb.SearchController.index');
+        const md = el ? JSON.parse(el.textContent).srp_results.metadata : null;
+        if (md && typeof md === 'object') {
+            for (const k of Object.keys(out)) {
+                if (typeof md[k] === 'number') out[k] = md[k];
+            }
+        }
+    } catch {}
+    return JSON.stringify(out);
 })()
 """
 
@@ -149,7 +196,20 @@ EXTRACT_DETAIL_JS = r"""
     }
 
     const vinMatch = text.match(/VIN[:\s]*([A-HJ-NPR-Z0-9]{17})/i);
-    const vin = ldVin || (vinMatch ? vinMatch[1] : '');
+    const vin = String(ldVin || (vinMatch ? vinMatch[1] : '')).toUpperCase();
+
+    // The page's activity JSON carries colors and dealer; used only when it
+    // names this page's VIN.
+    try {
+        const el = document.getElementById('initial-activity-data');
+        const act = el ? JSON.parse(el.textContent) : null;
+        if (act && typeof act === 'object' && vin.length === 17
+                && String(act.vin || '').toUpperCase() === vin) {
+            if (!ldExtColor && typeof act.exterior_color === 'string') ldExtColor = act.exterior_color;
+            if (!ldIntColor && typeof act.interior_color === 'string') ldIntColor = act.interior_color;
+            if (!ldDealer && typeof act.dealer_name === 'string') ldDealer = act.dealer_name;
+        }
+    } catch {}
 
     // Colors from page text (fallback)
     const extMatch = text.match(/Exterior\s*[Cc]olor[:\s]*([^\n]+)/);
@@ -271,6 +331,8 @@ async def fetch_detail_vin(browser, url, index, total):
         result = await page.evaluate(EXTRACT_DETAIL_JS)
         if not result:
             return "error", f"Detail {index}/{total} returned no data"
+        if not isinstance(result, str):
+            return "error", f"Detail {index}/{total} page script error"
 
         data = json.loads(result)
         if data.get("vin") and len(data["vin"]) == 17:
@@ -279,6 +341,45 @@ async def fetch_detail_vin(browser, url, index, total):
     except Exception as e:
         msg = " ".join(str(e).split())[:120] or type(e).__name__
         return "error", f"Detail {index}/{total} error: {msg}"
+
+
+def page_link_count(items):
+    """Today's per-page count for the stop rules: distinct full link URLs
+    (query kept), which is what the old extractor returned for a page."""
+    return len({it.get("fullUrl") or it["url"] for it in items})
+
+
+def _num_or_na(v):
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) else "n/a"
+
+
+async def log_page_diag(page, page_num, items, new_cars, before_scroll=None):
+    """Log-only: one '[Cars.com] page N: ...' line with link counts, new cars
+    and the page's own paging metadata. Never affects a stop or a result."""
+    try:
+        try:
+            after = _num_or_na(await page.evaluate(CHECK_RESULTS_JS))
+        except Exception:
+            after = "n/a"
+        meta = {}
+        try:
+            raw = await page.evaluate(SEARCH_META_JS)
+            parsed = json.loads(raw) if isinstance(raw, str) else None
+            if isinstance(parsed, dict):
+                meta = parsed
+        except Exception:
+            meta = {}
+        before = f"links before scroll {_num_or_na(before_scroll)}, " if page_num == 1 else ""
+        print(
+            f"[Cars.com] page {page_num}: {before}links after scroll {after}, "
+            f"distinct links {page_link_count(items)}, new cars {new_cars}, "
+            f"metadata page {_num_or_na(meta.get('page'))}, "
+            f"total_pages {_num_or_na(meta.get('total_pages'))}, "
+            f"total_listings {_num_or_na(meta.get('total_listings'))}",
+            file=sys.stderr,
+        )
+    except Exception:
+        pass
 
 
 async def main():
@@ -294,9 +395,44 @@ async def main():
 
 
 async def _run(browser):
-    all_items = []
     max_pages = 5
     cap_reason = ""
+    # Car dedup across all pages: a VIN enters emitted_vins only when a copy
+    # carrying it is emitted, so exactly one copy of each car is streamed.
+    emitted_vins = set()
+    known_urls = set()   # every URL already settled (emitted or queued)
+    queued = {}          # url -> VIN-less item waiting for its detail page
+    results = []         # emitted items (with VINs), in order
+
+    def collected():
+        return len(emitted_vins) + len(queued)
+
+    def take_page(page_items):
+        """Dedup one page's items; stream its new card-VIN cars. Returns the
+        number of new distinct cars (emitted or queued) on this page."""
+        before = collected()
+        new = []
+        for it in page_items:
+            url = it["url"]
+            v = (it.get("vin") or "").upper()
+            if len(v) == 17:
+                queued.pop(url, None)
+                known_urls.add(url)
+                if v in emitted_vins:
+                    continue
+                it["vin"] = v
+                emitted_vins.add(v)
+                results.append(it)
+                new.append(it)
+            else:
+                if url in known_urls:
+                    continue
+                known_urls.add(url)
+                queued[url] = it
+        if new:
+            print("__CARSCOM_PAGE_RESULTS__" + json.dumps(new) + "__END_PAGE__")
+            sys.stdout.flush()
+        return collected() - before
 
     # --- Page 1 ---
     print(f"[Cars.com] Loading search page 1...", file=sys.stderr)
@@ -314,6 +450,11 @@ async def _run(browser):
             print("[]")
             print("__CARSCOM_RESULTS_END__")
             return code
+
+    try:
+        before_scroll = await page.evaluate(CHECK_RESULTS_JS)
+    except Exception:
+        before_scroll = None
 
     # Wait for results to load, then scroll aggressively to trigger lazy loading
     await human_scroll(page)
@@ -341,13 +482,9 @@ async def _run(browser):
     if items is None:
         fail(5, "No search data on page 1")
         items = []
-    all_items.extend(items)
-    print(f"[Cars.com] Page 1: {len(items)} listings extracted", file=sys.stderr)
-
-    # Emit page results
-    if items:
-        print("__CARSCOM_PAGE_RESULTS__" + json.dumps(items) + "__END_PAGE__")
-        sys.stdout.flush()
+    new_cars = take_page(items)
+    print(f"[Cars.com] Page 1: {page_link_count(items)} listings extracted", file=sys.stderr)
+    await log_page_diag(page, 1, items, new_cars, before_scroll)
 
     # --- Pagination (URL-based: &page=N) ---
     # Also detect total count from the page to know when to stop
@@ -365,18 +502,20 @@ async def _run(browser):
     })()
     """
     total_reported = await page.evaluate(total_count_js)
+    if not isinstance(total_reported, (int, float)) or isinstance(total_reported, bool):
+        total_reported = 0  # unknown
     if total_reported > 0:
         print(f"[Cars.com] Page reports {total_reported} total results", file=sys.stderr)
 
     for page_num in range(2, max_pages + 1):
-        if len(items) < 20:
+        if page_link_count(items) < 20:
             # Less than a full page, likely last page
-            print(f"[Cars.com] Page {page_num - 1} had {len(items)} items (<20), stopping pagination", file=sys.stderr)
+            print(f"[Cars.com] Page {page_num - 1} had {page_link_count(items)} items (<20), stopping pagination", file=sys.stderr)
             break
 
         # If we already have more than reported total, stop
-        if total_reported > 0 and len(all_items) >= total_reported:
-            print(f"[Cars.com] Collected {len(all_items)} >= {total_reported} reported, stopping", file=sys.stderr)
+        if total_reported > 0 and collected() >= total_reported:
+            print(f"[Cars.com] Collected {collected()} >= {total_reported} reported, stopping", file=sys.stderr)
             break
 
         await asyncio.sleep(random.uniform(3, 6))
@@ -402,38 +541,30 @@ async def _run(browser):
         if items is None:
             fail(5, f"No search data on page {page_num}")
             break
-        if len(items) == 0:
+        if page_link_count(items) == 0:
             print(f"[Cars.com] Page {page_num}: 0 results, stopping", file=sys.stderr)
             break
 
-        all_items.extend(items)
-        print(f"[Cars.com] Page {page_num}: {len(items)} listings (total: {len(all_items)})", file=sys.stderr)
-
-        if items:
-            print("__CARSCOM_PAGE_RESULTS__" + json.dumps(items) + "__END_PAGE__")
-            sys.stdout.flush()
+        new_cars = take_page(items)
+        print(f"[Cars.com] Page {page_num}: {page_link_count(items)} listings (total: {collected()})", file=sys.stderr)
+        await log_page_diag(page, page_num, items, new_cars)
     else:
         # The loop ran to max_pages without a stop condition: more pages may remain.
-        if len(items) >= 20 and not (total_reported > 0 and len(all_items) >= total_reported):
+        if page_link_count(items) >= 20 and not (total_reported > 0 and collected() >= total_reported):
             cap_reason = f"page cap: stopped at {max_pages} search pages with full pages left"
             print(f"[Cars.com] {cap_reason}", file=sys.stderr)
 
-    print(f"[Cars.com] Search phase complete: {len(all_items)} listings", file=sys.stderr)
+    print(f"[Cars.com] Search phase complete: {collected()} listings "
+          f"({len(results)} with card VINs, {len(queued)} need detail pages)", file=sys.stderr)
 
-    if not all_items:
+    if not results and not queued:
         print("__CARSCOM_RESULTS_START__")
         print("[]")
         print("__CARSCOM_RESULTS_END__")
         return FAIL["code"]
 
-    # --- Detail phase: fetch VINs ---
-    # Deduplicate by URL
-    seen_urls = set()
-    unique_items = []
-    for item in all_items:
-        if item["url"] not in seen_urls:
-            seen_urls.add(item["url"])
-            unique_items.append(item)
+    # --- Detail phase: fetch VINs, only for cards without one ---
+    unique_items = list(queued.values())
 
     detail_limit = min(len(unique_items), 60)
     if len(unique_items) > detail_limit:
@@ -451,8 +582,14 @@ async def _run(browser):
         item = unique_items[i]
 
         status, detail = await fetch_detail_vin(browser, item["url"], i + 1, detail_limit)
-        if status == "ok":
-            item["vin"] = detail["vin"]
+        if status == "ok" and str(detail["vin"]).upper() in emitted_vins:
+            # This car was already emitted under another URL: keep one copy.
+            ok_count += 1
+            consecutive_fail = 0
+        elif status == "ok":
+            item["vin"] = str(detail["vin"]).upper()
+            emitted_vins.add(item["vin"])
+            results.append(item)
             if detail.get("exteriorColor"):
                 item["exteriorColor"] = detail["exteriorColor"]
             if detail.get("interiorColor"):
@@ -489,8 +626,8 @@ async def _run(browser):
 
     print(f"[Cars.com] Detail pages: {ok_count} ok, {fail_count} failed", file=sys.stderr)
 
-    # Build final results — only those with VINs
-    final = [item for item in unique_items if item.get("vin") and len(item.get("vin", "")) == 17]
+    # Final results: every emitted car (card VIN or detail VIN), each VIN once
+    final = results
 
     # Log samples
     for item in final[:3]:
@@ -501,7 +638,7 @@ async def _run(browser):
             file=sys.stderr,
         )
 
-    print(f"[Cars.com] Done — {len(final)} listings with VINs ({len(unique_items)} total)", file=sys.stderr)
+    print(f"[Cars.com] Done — {len(final)} listings with VINs ({collected()} total)", file=sys.stderr)
     print("__CARSCOM_RESULTS_START__")
     print(json.dumps(final))
     print("__CARSCOM_RESULTS_END__")

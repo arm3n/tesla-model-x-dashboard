@@ -72,7 +72,12 @@ class Page:
                 items = [{"vin": vin(i), "year": 2024, "price": 70000 + i, "mileage": 1000, "trim": "Plaid", "exteriorColor": "Red", "numberOfSeats": 6} for i in spec["vins"]]
                 return json.dumps({"items": items, "total": S["total"], "pages": len(pages)})
         if kind == "cars":
-            pages = S["search"]
+            # "cards": explicit pages of {id, vin, q} (vin None = a VIN-less card;
+            # q = the link's query string); "repeat": pages 2-5 repeat page 1.
+            cards = S.get("cards")
+            if cards is not None and S.get("repeat"):
+                cards = cards + [cards[0]] * 4
+            pages = [len(p) for p in cards] if cards is not None else S["search"]
             n = self.page_num()
             start = sum(pages[: n - 1])
             if "vehicledetail" in self.url:
@@ -80,14 +85,27 @@ class Page:
                 if d == "error": raise RuntimeError("detail page\ncrashed")
                 if d == "error_blank": raise RuntimeError("")
                 if d == "empty": return None
+                if d == "nonstring": return {"vin": vin(self.index())}
                 if d == "no_vin": return json.dumps({"vin": ""})
-                return json.dumps({"vin": vin(self.index())})
+                dv = S.get("detail_vins", {}).get(str(self.index()))
+                return json.dumps({"vin": vin(dv if dv is not None else self.index())})
             if "links.length" in expr:
                 return pages[n - 1] if n <= len(pages) else 0
             if "total-filter-count" in expr:
                 return 0
+            if "SearchController" in expr:
+                return S["meta"] if "meta" in S else None
             if n > len(pages):
                 return json.dumps([])
+            if cards is not None:
+                out = []
+                for c in cards[n - 1]:
+                    url = "https://www.cars.com/vehicledetail/%d/" % c["id"]
+                    it = {"url": url, "fullUrl": url + c.get("q", ""), "year": 2024, "price": 70000, "mileage": 1000, "trim": "Plaid"}
+                    if c.get("vin") is not None:
+                        it["vin"] = vin(c["vin"])
+                    out.append(it)
+                return json.dumps(out)
             return json.dumps([{"url": "https://www.cars.com/vehicledetail/%d/" % (start + k), "year": 2024, "price": 70000, "mileage": 1000}
                                for k in range(pages[n - 1])])
         return None
@@ -299,6 +317,118 @@ describe("cars-com-fetch.py", () => {
     const r = await run("cars", { search: [6] });
     expectHealthy(r);
     expect(r.cars.length).toBe(6);
+  });
+
+  // 4g-C: card VINs, dedup and the per-page diagnostics. A card is {id, vin, q}:
+  // its url is vehicledetail/<id>/, its fullUrl adds q, and vin null means VIN-less
+  // (the detail page then gives VIN <id>, or detail_vins[id]).
+  const cd = (id: number, v: number | null = id, q = "") => ({ id, vin: v, q });
+  const cardPage = (from: number, n: number) => range(from, from + n).map((i) => cd(i));
+  const vinsOf = (r: Run) => r.cars.map((c) => c.vin);
+  const noDetails = (r: Run) => expect(r.stderr).toContain("Fetching 0 detail pages");
+
+  test("24 links with 2 repeated cars under other URLs: 22 cars, each VIN streamed once, no detail requests", async () => {
+    const p1 = [...cardPage(0, 22), cd(100, 3, "?sid=s1"), cd(101, 7, "?sid=s2")];
+    const r = await run("cars", { cards: [p1] });
+    expectHealthy(r);
+    expect(r.cars.length).toBe(22);
+    expect(new Set(vinsOf(r)).size).toBe(22);
+    noDetails(r);
+  });
+
+  test("a last page of 10 cars with two identical links each stops the loop, as today", async () => {
+    const p2 = range(30, 40).flatMap((i) => [cd(i, i, "?a=1"), cd(i, i, "?a=1")]);
+    const r = await run("cars", { cards: [cardPage(0, 24), p2, cardPage(50, 24)] });
+    expectHealthy(r);
+    expect(r.stderr).not.toContain("Loading page 3");
+    expect(r.cars.length).toBe(34);
+  });
+
+  test("a card-VIN copy of an already-emitted car settles a URL a VIN-less card had queued: one car, no detail", async () => {
+    const r = await run("cars", { cards: [[cd(1, 1), cd(2, null), cd(2, 1, "?sid=x")]] });
+    expectHealthy(r);
+    expect(vinsOf(r)).toEqual(["7SAXCBE60PF000001"]);
+    noDetails(r);
+  });
+
+  test("VIN-less copy first, card-VIN copy of the same URL later on the page: one car, no detail", async () => {
+    const r = await run("cars", { cards: [[cd(5, null), cd(5, 5, "?sid=x")]] });
+    expectHealthy(r);
+    expect(r.cars.length).toBe(1);
+    noDetails(r);
+  });
+
+  test("VIN-less copy on page 1, card-VIN copy of the same URL on page 2: one car, no detail", async () => {
+    const r = await run("cars", { cards: [[cd(500, null), ...cardPage(0, 20)], [cd(500, 500, "?sid=x")]] });
+    expectHealthy(r);
+    expect(r.cars.length).toBe(21);
+    expect(new Set(vinsOf(r)).size).toBe(21);
+    noDetails(r);
+  });
+
+  test("card-VIN copy first, VIN-less copy of the same URL later: one car, no detail", async () => {
+    const r = await run("cars", { cards: [[cd(5, 5), cd(5, null, "?sid=x")]] });
+    expectHealthy(r);
+    expect(r.cars.length).toBe(1);
+    noDetails(r);
+  });
+
+  test("a VIN-less card whose detail VIN was already emitted: one car", async () => {
+    const r = await run("cars", { cards: [[cd(5, 5), cd(600, null)]], detail_vins: { "600": 5 } });
+    expectHealthy(r);
+    expect(r.stderr).toContain("Fetching 1 detail pages");
+    expect(r.cars.length).toBe(1);
+  });
+
+  test("a VIN-less card whose detail VIN is new: one more car", async () => {
+    const r = await run("cars", { cards: [[cd(5, 5), cd(600, null)]] });
+    expectHealthy(r);
+    expect(r.stderr).toContain("Fetching 1 detail pages");
+    expect(r.cars.length).toBe(2);
+    expect(new Set(vinsOf(r)).size).toBe(2);
+  });
+
+  test("65 card-VIN cars over 4 pages: no detail cap, 65 cars", async () => {
+    const r = await run("cars", { cards: [cardPage(0, 20), cardPage(20, 20), cardPage(40, 20), cardPage(60, 5)] });
+    expectHealthy(r);
+    expect(r.cars.length).toBe(65);
+    noDetails(r);
+  });
+
+  test("a non-string evaluate result on a detail page: exit 3, page script error", async () => {
+    const r = await run("cars", { search: [3], details: { "1": "nonstring" } });
+    expectError(r, 3, /FAILED: Detail 2\/3 page script error/);
+    expect(r.cars.length).toBe(2);
+  });
+
+  test("the summary sample lines print with numbers", async () => {
+    const r = await run("cars", { cards: [cardPage(0, 3)] });
+    expectHealthy(r);
+    expect(r.stderr).toMatch(/VIN=7SAXCBE60PF000000 \$70,000 2024 Plaid 1,000mi/);
+  });
+
+  test("a card-VIN page repeated as pages 2-5: page cap, incomplete (today's rule still fires)", async () => {
+    const r = await run("cars", { cards: [cardPage(0, 22)], repeat: true });
+    expect(r.err).toBeInstanceOf(ScraperIncompleteError);
+    expect(String(r.err)).toMatch(/FAILED: page cap: stopped at 5 search pages/);
+    expect(r.cars.length).toBe(22);
+  });
+
+  test("diagnostics: the page line shows link counts, new cars and the page's metadata", async () => {
+    const meta = JSON.stringify({ page: 1, total_pages: 2, total_listings: 28 });
+    const r = await run("cars", { cards: [[...cardPage(0, 22), cd(100, 3, "?s")]], meta });
+    expectHealthy(r);
+    expect(r.stderr).toContain(
+      "[Cars.com] page 1: links before scroll 23, links after scroll 23, distinct links 23, new cars 22, metadata page 1, total_pages 2, total_listings 28");
+  });
+
+  test("diagnostics: a non-string, non-dict or missing metadata answer logs n/a and the run is unaffected", async () => {
+    for (const meta of [{ page: 1 }, 7, "[1, 2]", "{bad json", undefined]) {
+      const r = await run("cars", { cards: [cardPage(0, 3)], ...(meta === undefined ? {} : { meta }) });
+      expectHealthy(r);
+      expect(r.cars.length).toBe(3);
+      expect(r.stderr).toContain("new cars 3, metadata page n/a, total_pages n/a, total_listings n/a");
+    }
   });
 });
 
