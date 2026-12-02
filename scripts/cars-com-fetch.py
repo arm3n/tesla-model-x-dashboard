@@ -353,9 +353,10 @@ def _num_or_na(v):
     return v if isinstance(v, (int, float)) and not isinstance(v, bool) else "n/a"
 
 
-async def log_page_diag(page, page_num, items, new_cars, before_scroll=None):
-    """Log-only: one '[Cars.com] page N: ...' line with link counts, new cars
-    and the page's own paging metadata. Never affects a stop or a result."""
+async def log_page_diag(page, page_num, items, new_vins, waiting, before_scroll=None):
+    """Log-only: one '[Cars.com] page N: ...' line with link counts, the VINs
+    first streamed on this page, the URLs still waiting for a detail page after
+    it, and the page's own paging metadata. Never affects a stop or a result."""
     try:
         try:
             after = _num_or_na(await page.evaluate(CHECK_RESULTS_JS))
@@ -372,7 +373,8 @@ async def log_page_diag(page, page_num, items, new_cars, before_scroll=None):
         before = f"links before scroll {_num_or_na(before_scroll)}, " if page_num == 1 else ""
         print(
             f"[Cars.com] page {page_num}: {before}links after scroll {after}, "
-            f"distinct links {page_link_count(items)}, new cars {new_cars}, "
+            f"distinct links {page_link_count(items)}, new VINs {new_vins}, "
+            f"waiting for detail {waiting}, "
             f"metadata page {_num_or_na(meta.get('page'))}, "
             f"total_pages {_num_or_na(meta.get('total_pages'))}, "
             f"total_listings {_num_or_na(meta.get('total_listings'))}",
@@ -409,11 +411,7 @@ async def _run(browser):
 
     def take_page(page_items):
         """Dedup one page's items; stream its new card-VIN cars. Returns the
-        number of cars first seen on this page: cars emitted here whose URL
-        was not already queued before this page, plus URLs this page left
-        queued. A card that settles a URL queued earlier is not a new car."""
-        queued_before = set(queued)
-        added = 0
+        number of VINs first streamed on this page."""
         new = []
         for it in page_items:
             url = it["url"]
@@ -427,18 +425,15 @@ async def _run(browser):
                 emitted_vins.add(v)
                 results.append(it)
                 new.append(it)
-                if url not in queued_before:
-                    added += 1
             else:
                 if url in known_urls:
                     continue
                 known_urls.add(url)
                 queued[url] = it
-        added += len(set(queued) - queued_before)
         if new:
             print("__CARSCOM_PAGE_RESULTS__" + json.dumps(new) + "__END_PAGE__")
             sys.stdout.flush()
-        return added
+        return len(new)
 
     # --- Page 1 ---
     print(f"[Cars.com] Loading search page 1...", file=sys.stderr)
@@ -488,9 +483,9 @@ async def _run(browser):
     if items is None:
         fail(5, "No search data on page 1")
         items = []
-    new_cars = take_page(items)
+    new_vins = take_page(items)
     print(f"[Cars.com] Page 1: {page_link_count(items)} listings extracted", file=sys.stderr)
-    await log_page_diag(page, 1, items, new_cars, before_scroll)
+    await log_page_diag(page, 1, items, new_vins, len(queued), before_scroll)
 
     # --- Pagination (URL-based: &page=N) ---
     # Also detect total count from the page to know when to stop
@@ -549,12 +544,12 @@ async def _run(browser):
             break
         if page_link_count(items) == 0:
             print(f"[Cars.com] Page {page_num}: 0 results, stopping", file=sys.stderr)
-            await log_page_diag(page, page_num, items, 0)
+            await log_page_diag(page, page_num, items, 0, len(queued))
             break
 
-        new_cars = take_page(items)
+        new_vins = take_page(items)
         print(f"[Cars.com] Page {page_num}: {page_link_count(items)} listings (total: {collected()})", file=sys.stderr)
-        await log_page_diag(page, page_num, items, new_cars)
+        await log_page_diag(page, page_num, items, new_vins, len(queued))
     else:
         # The loop ran to max_pages without a stop condition: more pages may remain.
         if page_link_count(items) >= 20 and not (total_reported > 0 and collected() >= total_reported):

@@ -347,7 +347,7 @@ describe("cars-com-fetch.py", () => {
   test("a card-VIN copy of an already-emitted car settles a URL a VIN-less card had queued: one car, no detail", async () => {
     const r = await run("cars", { cards: [[cd(1, 1), cd(2, null), cd(2, 1, "?sid=x")]] });
     expectHealthy(r);
-    expect(r.stderr).toMatch(/\[Cars\.com\] page 1: .*distinct links 3, new cars 1,/);
+    expect(r.stderr).toMatch(/\[Cars\.com\] page 1: .*distinct links 3, new VINs 1, waiting for detail 0,/);
     expect(vinsOf(r)).toEqual(["7SAXCBE60PF000001"]);
     noDetails(r);
   });
@@ -415,12 +415,12 @@ describe("cars-com-fetch.py", () => {
     expect(r.cars.length).toBe(22);
   });
 
-  test("diagnostics: the page line shows link counts, new cars and the page's metadata", async () => {
+  test("diagnostics: the page line shows link counts, new VINs, waiting URLs and the page's metadata", async () => {
     const meta = JSON.stringify({ page: 1, total_pages: 2, total_listings: 28 });
     const r = await run("cars", { cards: [[...cardPage(0, 22), cd(100, 3, "?s")]], meta });
     expectHealthy(r);
     expect(r.stderr).toContain(
-      "[Cars.com] page 1: links before scroll 23, links after scroll 23, distinct links 23, new cars 22, metadata page 1, total_pages 2, total_listings 28");
+      "[Cars.com] page 1: links before scroll 23, links after scroll 23, distinct links 23, new VINs 22, waiting for detail 0, metadata page 1, total_pages 2, total_listings 28");
   });
 
   test("the Done total counts each car once after detail pages", async () => {
@@ -437,20 +437,28 @@ describe("cars-com-fetch.py", () => {
     expect(failed.stderr).toContain("Done — 4 listings with VINs (6 total)");
   });
 
-  test("diagnostics: a card that settles an earlier queued URL is not a new car, and cannot hide one", async () => {
+  test("diagnostics: new VINs and URLs waiting for detail are exact in any card order", async () => {
     const p1 = [...cardPage(0, 19), cd(99, null)];
+    const line2 = (r: Run) => r.stderr.split(/\r?\n/).find((l) => l.startsWith("[Cars.com] page 2:")) ?? "";
     const withNew = await run("cars", { cards: [p1, [cd(99, 1), cd(200, 200)]] });
     expectHealthy(withNew);
-    expect(withNew.stderr).toMatch(/\[Cars\.com\] page 2: links after scroll 2, distinct links 2, new cars 1,/);
+    expect(withNew.stderr).toContain("distinct links 20, new VINs 19, waiting for detail 1,");
+    expect(line2(withNew)).toContain("distinct links 2, new VINs 1, waiting for detail 0,");
     expect(withNew.cars.length).toBe(20);
     const without = await run("cars", { cards: [p1, [cd(99, 1)]] });
-    expect(without.stderr).toMatch(/\[Cars\.com\] page 2: links after scroll 1, distinct links 1, new cars 0,/);
+    expect(line2(without)).toContain("distinct links 1, new VINs 0, waiting for detail 0,");
     expect(without.cars.length).toBe(19);
-    // the queued URL resolved by its own new VIN on page 2: already counted on page 1
     const own = await run("cars", { cards: [p1, [cd(99, 99)]] });
-    expect(own.stderr).toMatch(/\[Cars\.com\] page 2: links after scroll 1, distinct links 1, new cars 0,/);
+    expect(line2(own)).toContain("distinct links 1, new VINs 1, waiting for detail 0,");
     expect(own.cars.length).toBe(20);
     expect(own.stderr).toContain("Fetching 0 detail pages");
+    // the queued URL and another URL carrying the same new VIN, in both orders
+    for (const p2 of [[cd(200, 99), cd(99, 99)], [cd(99, 99), cd(200, 99)]]) {
+      const r = await run("cars", { cards: [p1, p2] });
+      expect(line2(r)).toContain("distinct links 2, new VINs 1, waiting for detail 0,");
+      expect(r.cars.length).toBe(20);
+      expect(r.stderr).toContain("Fetching 0 detail pages");
+    }
   });
 
   test("diagnostics: an empty later page still logs its line, and the run stops as before", async () => {
@@ -460,7 +468,7 @@ describe("cars-com-fetch.py", () => {
     expect(r.cars.length).toBe(24);
     expect(r.stderr).toContain("Page 2: 0 results, stopping");
     expect(r.stderr).toContain(
-      "[Cars.com] page 2: links after scroll 0, distinct links 0, new cars 0, metadata page 2, total_pages 2, total_listings 24");
+      "[Cars.com] page 2: links after scroll 0, distinct links 0, new VINs 0, waiting for detail 0, metadata page 2, total_pages 2, total_listings 24");
     expect(r.stderr).not.toContain("Loading page 3");
   });
 
@@ -490,7 +498,7 @@ describe("cars-com-fetch.py", () => {
       const r = await run("cars", { cards: [cardPage(0, 3)], ...(meta === undefined ? {} : { meta }) });
       expectHealthy(r);
       expect(r.cars.length).toBe(3);
-      expect(r.stderr).toContain("new cars 3, metadata page n/a, total_pages n/a, total_listings n/a");
+      expect(r.stderr).toContain("new VINs 3, waiting for detail 0, metadata page n/a, total_pages n/a, total_listings n/a");
     }
   });
 });
