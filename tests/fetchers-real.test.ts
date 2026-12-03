@@ -76,10 +76,10 @@ class Page:
                 return json.dumps({"items": items, "total": S["total"], "pages": len(pages)})
         if kind == "cars":
             # "cards": explicit pages of {id, vin, q} (vin None = a VIN-less card;
-            # q = the link's query string); "repeat": pages 2-5 repeat page 1.
+            # q = the link's query string); "repeat": pages 2-8 repeat page 1.
             cards = S.get("cards")
             if cards is not None and S.get("repeat"):
-                cards = cards + [cards[0]] * 4
+                cards = cards + [cards[0]] * 7
             pages = [len(p) for p in cards] if cards is not None else S["search"]
             n = self.page_num()
             start = sum(pages[: n - 1])
@@ -414,10 +414,10 @@ describe("cars-com-fetch.py", () => {
   });
 
   test("both caps: incomplete, the first cap reason (page cap) is kept", async () => {
-    const r = await run("cars", { search: [20, 20, 20, 20, 20] });
+    const r = await run("cars", { search: [20, 20, 20, 20, 20, 20, 20, 20] });
     expect(r.err).toBeInstanceOf(ScraperIncompleteError);
-    expect(String(r.err)).toMatch(/FAILED: page cap: stopped at 5 search pages/);
-    expect(r.stderr).toContain("detail cap: 60 of 100 listings");
+    expect(String(r.err)).toMatch(/FAILED: page cap: stopped at 8 search pages/);
+    expect(r.stderr).toContain("detail cap: 60 of 160 listings");
   });
 
   test("healthy control: every detail found, exit 0, no FAILED line", async () => {
@@ -515,11 +515,47 @@ describe("cars-com-fetch.py", () => {
     expect(r.stderr).toMatch(/VIN=7SAXCBE60PF000000 \$70,000 2024 Plaid 1,000mi/);
   });
 
-  test("a card-VIN page repeated as pages 2-5: page cap, incomplete (today's rule still fires)", async () => {
+  test("a card-VIN page repeated as pages 2-8: page cap, incomplete (today's rule still fires)", async () => {
     const r = await run("cars", { cards: [cardPage(0, 22)], repeat: true });
     expect(r.err).toBeInstanceOf(ScraperIncompleteError);
-    expect(String(r.err)).toMatch(/FAILED: page cap: stopped at 5 search pages/);
+    expect(String(r.err)).toMatch(/FAILED: page cap: stopped at 8 search pages/);
     expect(r.cars.length).toBe(22);
+  });
+
+  // Synthetic scenarios for the 8-page cap. Pages 1-5 copy the shape seen on
+  // 2026-12-03 (24 cards each, 99 distinct cars, a reported total of 140); what
+  // the site returns after page 5 has not been observed, so both outcomes are pinned.
+  const searchLoads = (r: Run) => gets(r).filter((u) => u.includes("/shopping/results/")).length;
+  const firstFivePages = () => {
+    const pages: ReturnType<typeof cd>[][] = [];
+    let id = 1000;
+    let v = 0;
+    for (const fresh of [24, 19, 19, 19, 18]) {
+      // `fresh` new cars, then repeats of cars from page 1 under new links
+      pages.push(range(0, 24).map((k) => cd(id++, k < fresh ? v++ : k - fresh)));
+    }
+    return { pages, nextId: id, nextVin: v };
+  };
+
+  test("assumed: a short page 6 and an empty page 7: 7 search pages, done, every distinct car", async () => {
+    const { pages, nextId, nextVin } = firstFivePages();
+    const p6 = range(0, 20).map((k) => cd(nextId + k, k < 10 ? nextVin + k : k - 10));
+    const r = await run("cars", { cards: [...pages, p6], total_count: 140 });
+    expectHealthy(r);
+    expect(searchLoads(r)).toBe(7);
+    expect(r.stderr).toContain("Page 7: 0 results, stopping");
+    expect(new Set(vinsOf(r)).size).toBe(109);
+    expect(r.cars.length).toBe(109);
+  });
+
+  test("assumed: full pages repeat past the last page: stops at the 8-page cap, incomplete", async () => {
+    const { pages, nextId, nextVin } = firstFivePages();
+    const p6 = range(0, 24).map((k) => cd(nextId + k, nextVin + k));
+    const r = await run("cars", { cards: [...pages, p6, p6, p6], total_count: 140 });
+    expect(r.err).toBeInstanceOf(ScraperIncompleteError);
+    expect(String(r.err)).toMatch(/FAILED: page cap: stopped at 8 search pages/);
+    expect(searchLoads(r)).toBe(8);
+    expect(r.cars.length).toBe(123);
   });
 
   test("diagnostics: the page line shows link counts, new VINs, waiting URLs and the page's metadata", async () => {

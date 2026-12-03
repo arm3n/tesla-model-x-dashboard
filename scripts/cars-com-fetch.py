@@ -395,8 +395,15 @@ async def main():
             pass
 
 
+# Search page cap. Cars.com returns 24 cards per page whatever page_size asks
+# for; on 2026-12-03 the all-trims search reported 140 cars over 6 pages. The
+# loop does not read the site's total_pages: it stops on a short page (<20
+# links), a page with 0 results, the reported total reached, or this cap.
+MAX_PAGES = 8
+
+
 async def _run(browser):
-    max_pages = 5
+    max_pages = MAX_PAGES
     cap_reason = ""
     # Car dedup across all pages: a VIN enters emitted_vins only when a copy
     # carrying it is emitted, so exactly one copy of each car is streamed.
