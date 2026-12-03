@@ -1,7 +1,7 @@
 // Linux/macOS process-tree kill: a disposable sh tree started with the scrapers'
 // spawn options. One child ignores SIGTERM, so only the SIGKILL escalation ends it.
 // No car site is involved. Skipped on Windows (taskkill /T is unchanged there).
-import { describe, test, expect, afterAll } from "bun:test";
+import { describe, test, expect, beforeEach, afterEach } from "bun:test";
 import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -22,6 +22,16 @@ function state(pid: number): "gone" | "zombie" | "alive" {
 }
 
 describe.skipIf(isWin)("killProcessTree on Linux", () => {
+  // G3 runs these inside the container, where DASHBOARD_PASSWORD is set; the
+  // in-process handler requests carry no login, so clear it for each test.
+  const savedPass = process.env.DASHBOARD_PASSWORD;
+  const savedUser = process.env.DASHBOARD_USER;
+  beforeEach(() => { delete process.env.DASHBOARD_PASSWORD; delete process.env.DASHBOARD_USER; });
+  afterEach(() => {
+    if (savedPass === undefined) delete process.env.DASHBOARD_PASSWORD; else process.env.DASHBOARD_PASSWORD = savedPass;
+    if (savedUser === undefined) delete process.env.DASHBOARD_USER; else process.env.DASHBOARD_USER = savedUser;
+  });
+
   test("SIGTERM ends the parent; SIGKILL to the group ends a child that ignores SIGTERM", async () => {
     // The resistant child prints its ready line only after it has set its trap.
     const script = [

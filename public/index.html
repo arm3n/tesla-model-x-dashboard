@@ -1199,6 +1199,7 @@
           const entries = (data && data.entries) || [];
           for (const e of entries.slice(-5)) addProgressLine(e.msg, e.type === 'done' ? 'done' : e.type === 'error' ? 'error' : '');
           const failed = (hadError || entries.some((e) => e.type === 'error')) && !entries.some((e) => e.type === 'done');
+          if (data && data.scrapers) renderScraperTable(data.scrapers);
           finishJob(failed);
         },
         onGiveUp: () => {
