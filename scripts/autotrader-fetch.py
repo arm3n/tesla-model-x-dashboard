@@ -454,19 +454,33 @@ async def main(argv):
     max_pages = int(arg(argv, "--max-pages", "12"))
     timeout = float(arg(argv, "--timeout", "480"))
     print("[Autotrader] Launching undetected Chrome...", file=sys.stderr)
-    if "--minimized" in argv:
-        browser = await uc.start(headless=False, browser_args=MINIMIZED_ARGS)
-    else:
-        browser = await uc.start(headless=False)
+    held = []
+
+    async def go():
+        # One deadline covers Chrome startup and the page loop.
+        if "--minimized" in argv:
+            held.append(await uc.start(headless=False, browser_args=MINIMIZED_ARGS))
+        else:
+            held.append(await uc.start(headless=False))
+        return await run(held[0], uc.cdp, years, max_pages)
+
     try:
-        return await asyncio.wait_for(run(browser, uc.cdp, years, max_pages), timeout=timeout)
+        return await asyncio.wait_for(go(), timeout=timeout)
     except asyncio.TimeoutError:
         return fail(7, f"Timed out after {timeout:g}s")
     finally:
+        # Stop the returned browser, and any Chrome that a cut-off start had
+        # already launched (nodriver registers it once the process exists).
+        started = list(held)
         try:
-            browser.stop()
+            started += [b for b in uc.util.get_registered_instances() if b not in started]
         except Exception:
             pass
+        for b in started:
+            try:
+                b.stop()
+            except Exception:
+                pass
 
 
 def parse_file(path):

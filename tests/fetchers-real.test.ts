@@ -195,13 +195,20 @@ class ATTab:
 
 class Browser:
     async def get(self, url): return ATTab() if S["kind"] == "autotrader" else Page(url)
-    def stop(self): pass
+    def stop(self): print("[harness] stop", file=sys.stderr)
 
+REGISTERED = set()
 fake = types.ModuleType("nodriver")
-async def start(**_k):
+async def start(**k):
+    print("[harness] start headless=%r args=%s" % (k.get("headless"), json.dumps(k.get("browser_args"))), file=sys.stderr)
     if "crash_on_start" in S: raise RuntimeError(S["crash_on_start"])
-    return Browser()
+    b = Browser()
+    REGISTERED.add(b)  # nodriver registers the instance once Chrome is launched
+    if S.get("start_delay"):
+        await real_sleep(S["start_delay"])
+    return b
 fake.start = start
+fake.util = types.SimpleNamespace(get_registered_instances=lambda: REGISTERED)
 fake.cdp = types.SimpleNamespace(
     runtime=types.SimpleNamespace(evaluate=lambda **k: k["expression"]),
     page=types.SimpleNamespace(navigate=lambda url: ("navigate", url)),
@@ -761,6 +768,32 @@ describe("autotrader-fetch.py", () => {
     expect(String(r.err)).toMatch(/FAILED: Timed out after 2s/);
     expect(r.cars.length).toBe(25);
   }, 20_000);
+
+  test("the --timeout covers Chrome startup: a stalled start exits 7 and the launched Chrome is stopped", async () => {
+    const t0 = Date.now();
+    const r = await run("autotrader", { start_delay: 30, total: 25, pages: [{ ids: ids(0, 25) }] }, ["--timeout", "1"]);
+    expect(Date.now() - t0).toBeLessThan(15_000);
+    expect(r.err).toBeInstanceOf(ScraperTimeoutError);
+    expect(String(r.err)).toMatch(/FAILED: Timed out after 1s/);
+    expect(r.cars.length).toBe(0);
+    expect(r.stderr.split(/\r?\n/).filter((l) => l === "[harness] stop").length).toBe(1);
+  }, 20_000);
+
+  test("a normal run stops the browser once", async () => {
+    const r = await run("autotrader", { total: 25, pages: [{ ids: ids(0, 25) }] });
+    expect(r.err).toBeNull();
+    expect(r.stderr.split(/\r?\n/).filter((l) => l === "[harness] stop").length).toBe(1);
+  });
+
+  test("--minimized starts a headed Chrome off-screen and minimized; without it, plain headed", async () => {
+    const starts = (r: Run) => r.stderr.split(/\r?\n/).filter((l) => l.startsWith("[harness] start "));
+    const a = await run("autotrader", { total: 25, pages: [{ ids: ids(0, 25) }] }, ["--minimized"]);
+    expect(starts(a)).toEqual([
+      '[harness] start headless=False args=["--start-minimized", "--window-position=-32000,-32000", "--window-size=1366,900"]',
+    ]);
+    const b = await run("autotrader", { total: 25, pages: [{ ids: ids(0, 25) }] });
+    expect(starts(b)).toEqual(["[harness] start headless=False args=null"]);
+  });
 
   test("a crash at start: exit 1 with the message", async () => {
     const r = await run("autotrader", { crash_on_start: "chrome\n  not found", pages: [] });
