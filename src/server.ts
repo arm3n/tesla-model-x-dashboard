@@ -27,6 +27,16 @@ export interface FetchHandlerDeps {
   scrapers?: ScraperDef[];
   runEnrichment: (onProgress?: (msg: string) => void) => Promise<EnrichOutcome>;
   runEnrichmentForVins: (vins: string[], onProgress?: (msg: string) => void) => Promise<EnrichOutcome>;
+  /** Interval of the progress stream's keepalive comment (tests). Defaults to SSE_KEEPALIVE_MS. */
+  sseKeepaliveMs?: number;
+}
+
+/** The progress stream sends a comment this often, so neither Bun nor a proxy closes a quiet stream. */
+export const SSE_KEEPALIVE_MS = 15_000;
+
+/** The part of Bun's server the handler uses: a per-request idle timeout. */
+export interface ServerLike {
+  timeout?: (req: Request, seconds: number) => void;
 }
 
 /** True only for absolute http(s) URLs. */
@@ -137,7 +147,7 @@ function isSkipped(result: EnrichOutcome): boolean {
   return !Array.isArray(result.details) || ("skipped" in result && result.skipped === true);
 }
 
-export function createFetchHandler(deps: FetchHandlerDeps): (req: Request) => Promise<Response> {
+export function createFetchHandler(deps: FetchHandlerDeps): (req: Request, server?: ServerLike) => Promise<Response> {
   let refreshInProgress = false;
   let refreshLog: { time: number; msg: string; type: string }[] = [];
   let refreshSeq = 0;
@@ -242,7 +252,7 @@ export function createFetchHandler(deps: FetchHandlerDeps): (req: Request) => Pr
       .finally(endJob);
   }
 
-  return async function fetch(req: Request): Promise<Response> {
+  return async function fetch(req: Request, server?: ServerLike): Promise<Response> {
     const denied = checkAccess(req);
     if (denied) return denied;
     const url = new URL(req.url);
@@ -292,17 +302,30 @@ export function createFetchHandler(deps: FetchHandlerDeps): (req: Request) => Pr
 
     // SSE stream for live refresh progress
     if (url.pathname === "/api/refresh/stream") {
+      // No idle timeout for this request only (Bun's default is 10 s); the keepalive covers proxies
+      server?.timeout?.(req, 0);
+      let client: ReadableStreamDefaultController | null = null;
+      let keepalive: ReturnType<typeof setInterval> | null = null;
+      const stop = () => {
+        if (keepalive) clearInterval(keepalive);
+        keepalive = null;
+        if (client) sseClients.delete(client);
+      };
       const stream = new ReadableStream({
         start(controller) {
+          client = controller;
           sseClients.add(controller);
           // Send current state on connect
           controller.enqueue(`event: init\ndata: ${JSON.stringify({
             inProgress: refreshInProgress,
             scrapers: scraperStatuses,
           })}\n\n`);
+          keepalive = setInterval(() => {
+            try { controller.enqueue(": keepalive\n\n"); } catch { stop(); }
+          }, deps.sseKeepaliveMs ?? SSE_KEEPALIVE_MS);
         },
-        cancel(controller) {
-          sseClients.delete(controller);
+        cancel() {
+          stop();
         },
       });
       return new Response(stream, {
