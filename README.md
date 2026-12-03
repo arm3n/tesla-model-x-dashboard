@@ -162,6 +162,18 @@ bun run start
 
 The server listens on `127.0.0.1:3000` unless `HOST` or `PORT` says otherwise.
 
+### Hosting (container)
+
+`Dockerfile` builds an image for a hosted container (used on Railway). It has Bun, Python with nodriver in a venv at `/opt/venv`, Google Chrome, a virtual display (Xvfb) and Node.js. `docker/start.sh`:
+
+1. refuses to start when `DASHBOARD_PASSWORD` is unset or empty, so a public server always has a login;
+2. starts the virtual display and waits up to 10 s for it;
+3. runs the server with `HOST=0.0.0.0` and the database at `/data/listings.db` (mount a volume at `/data`).
+
+Set `DASHBOARD_PASSWORD` (and the API keys you use) as the host's variables, never in the image. `.dockerignore` keeps `data/` and `.env` out of the build.
+
+The container runs as root, so nodriver turns Chrome's sandbox off. The consequence: a browser exploit on a dealer page that a scraper visits could reach the service's API keys and the shared favorites and edits. This is accepted for a small private dashboard; don't reuse those API keys anywhere that matters more.
+
 ### Refresh Data
 
 Click **Refresh Now** in the dashboard, or run from the command line:
