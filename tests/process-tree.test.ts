@@ -29,6 +29,7 @@ describe.skipIf(isWin)("killProcessTree on Linux", () => {
     const proc = Bun.spawn(["sh", "-c", script], { stdout: "pipe", stderr: "ignore", ...SPAWN_GROUP });
     const reader = proc.stdout.getReader();
     const dec = new TextDecoder();
+    try {
     let out = "";
     const readyBy = Date.now() + 10_000;
     while (!(out.includes("ready") && /pids \d+ \d+/.test(out)) && Date.now() < readyBy) {
@@ -64,5 +65,10 @@ describe.skipIf(isWin)("killProcessTree on Linux", () => {
       Bun.sleep(5_000).then(() => false),
     ]);
     expect(closed).toBe(true);
+    } finally {
+      // Never leave the disposable tree behind, even when an assertion failed
+      try { process.kill(-proc.pid, "SIGKILL"); } catch {}
+      try { await reader.cancel(); } catch {}
+    }
   }, 30_000);
 });
