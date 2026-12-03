@@ -1,4 +1,5 @@
 import { resolve, sep } from "path";
+import { createHash, timingSafeEqual } from "crypto";
 import { getFilteredListings, getAllListings, excludeVin, unexcludeVin, getExcludedVins, setHw4Override, setUrlOverride, removeUrlOverride, getUrlOverrides, favoriteVin, unfavoriteVin, getFavorites, getScraperLogs, insertScraperLog, updateListingFields, removeListingOverrides, getListingOverrides, getLatestRefreshLogBySource, getStaleCount } from "./db.ts";
 import { refresh, refreshVins, SCRAPERS, SOURCE_NAME_MAP, disabledReason } from "../scripts/refresh.ts";
 import type { ScraperStatus, ScraperDef, RecheckOutcome } from "../scripts/refresh.ts";
@@ -47,6 +48,59 @@ async function readObject(req: Request): Promise<Record<string, any> | null> {
   } catch {
     return null;
   }
+}
+
+const sha256 = (s: string) => createHash("sha256").update(s, "utf8").digest();
+
+/**
+ * Login and cross-site checks, run before every route. Returns the refusal, or
+ * null to go on.
+ * - POST, PATCH, PUT and DELETE are refused (403) when the browser says the
+ *   request came from another site (`Sec-Fetch-Site`), or its `Origin` host
+ *   differs from `Host`. The page's own requests are same-origin; a client that
+ *   sends neither header carries no stored browser login.
+ * - When DASHBOARD_PASSWORD is set, every request needs HTTP Basic auth with
+ *   DASHBOARD_USER (default "tesla") and that password (401 otherwise). Unset,
+ *   there is no login, as on the owner's PC.
+ */
+export function checkAccess(req: Request, env: Record<string, string | undefined> = process.env): Response | null {
+  const password = env.DASHBOARD_PASSWORD;
+  if (password) {
+    const user = env.DASHBOARD_USER || "tesla";
+    const auth = req.headers.get("authorization") ?? "";
+    let ok = false;
+    if (/^basic /i.test(auth)) {
+      const decoded = Buffer.from(auth.slice(6).trim(), "base64").toString("utf8");
+      const i = decoded.indexOf(":");
+      if (i >= 0) {
+        // Compare fixed-length digests in constant time; both checks always run
+        const userOk = timingSafeEqual(sha256(decoded.slice(0, i)), sha256(user));
+        const passOk = timingSafeEqual(sha256(decoded.slice(i + 1)), sha256(password));
+        ok = userOk && passOk;
+      }
+    }
+    if (!ok) {
+      return new Response("Login required", {
+        status: 401,
+        headers: { "WWW-Authenticate": 'Basic realm="Tesla dashboard", charset="UTF-8"' },
+      });
+    }
+  }
+
+  const method = req.method.toUpperCase();
+  if (method === "POST" || method === "PATCH" || method === "PUT" || method === "DELETE") {
+    const forbidden = () => Response.json({ error: "cross-site request refused" }, { status: 403 });
+    const site = req.headers.get("sec-fetch-site");
+    if (site && site !== "same-origin" && site !== "none") return forbidden();
+    const origin = req.headers.get("origin");
+    if (origin) {
+      let originHost: string | null = null;
+      try { originHost = new URL(origin).host; } catch { originHost = null; }
+      const host = req.headers.get("host") ?? new URL(req.url).host;
+      if (!originHost || originHost.toLowerCase() !== host.toLowerCase()) return forbidden();
+    }
+  }
+  return null;
 }
 
 const badJson = () => Response.json({ error: "request body must be a JSON object" }, { status: 400 });
@@ -189,6 +243,8 @@ export function createFetchHandler(deps: FetchHandlerDeps): (req: Request) => Pr
   }
 
   return async function fetch(req: Request): Promise<Response> {
+    const denied = checkAccess(req);
+    if (denied) return denied;
     const url = new URL(req.url);
 
     if (url.pathname === "/api/listings") {

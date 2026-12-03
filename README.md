@@ -136,11 +136,17 @@ EBAY_CLIENT_SECRET=your_client_secret_here
 # PORT=3000
 # HOST=127.0.0.1
 # DASHBOARD_DB=data/listings.db
+
+# Optional: login (for a server others can reach)
+# DASHBOARD_PASSWORD=
+# DASHBOARD_USER=tesla
 ```
 
 - MarketCheck, Auto.dev and eBay Motors each fail their own run with an error if their key is missing; the other sources still run. Leave a source unchecked in the refresh dialog if you don't use it.
 - If `BRAVE_API_KEY` is not set at all, the key is read from the `brave-search` MCP server entry in `~/.claude.json`, if there is one. Setting it to an empty value turns enrichment off.
 - `DASHBOARD_DB` (default `data/listings.db`) is used by both the server and `bun run refresh`.
+- `DASHBOARD_PASSWORD` turns on a login: every page and API request then needs HTTP Basic auth with `DASHBOARD_USER` (default `tesla`) and that password. Without it there is no login, which is fine for a server only you can reach.
+- Requests that change data (POST, PATCH, PUT, DELETE) are refused when the browser says they came from another site, so a page on another site cannot use your login to start a refresh or edit listings.
 
 ### Run
 
