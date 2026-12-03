@@ -661,6 +661,7 @@
     <div id="grid" class="ag-theme-alpine-dark" style="width: 100%; height: 100%;"></div>
   </div>
 
+  <script src="/refresh-recovery.js"></script>
   <script>
     const gridDiv = document.getElementById('grid');
     let gridApi = null;
@@ -1160,28 +1161,53 @@
       });
 
       sseSource.addEventListener('done', (e) => {
-        resetRefreshButton();
-        document.getElementById('progressSpinner').style.display = 'none';
-
         const allProgress = document.getElementById('progressLog');
         const hasDone = allProgress?.querySelector('.done');
-        if (hasError && !hasDone) {
-          document.getElementById('progressTitle').textContent = currentOpType + ' failed';
-        } else {
-          document.getElementById('progressTitle').textContent = currentOpType + ' complete';
-        }
-        loadListings();
         disconnectSSE();
-        hideProgress(5000);
+        finishJob(hasError && !hasDone);
       });
 
       sseSource.onerror = () => {
-        // Connection lost — close and let user retry
+        // Connection lost. If a job is running, follow it by polling instead.
         clearTimeout(readyTimer);
         markReady();
+        const jobRunning = document.getElementById('refreshBtn').disabled;
         disconnectSSE();
+        if (jobRunning) startJobRecovery(hasError);
       };
       return sseReady;
+    }
+
+    /** End of a job (from the stream's done event or from recovery): reset the UI and reload. */
+    function finishJob(failed) {
+      resetRefreshButton();
+      document.getElementById('progressSpinner').style.display = 'none';
+      document.getElementById('progressTitle').textContent = currentOpType + (failed ? ' failed' : ' complete');
+      loadListings();
+      hideProgress(5000);
+    }
+
+    let jobRecovery = null;
+    /** The stream dropped mid-job: poll the read-only progress endpoint until the job ends. */
+    function startJobRecovery(hadError) {
+      if (jobRecovery) return;
+      addProgressLine('Lost the live progress stream; checking the job every 5 s...', '');
+      jobRecovery = RefreshRecovery.startRecovery({
+        fetchFn: (u, init) => fetch(u, init),
+        onDone: (data) => {
+          jobRecovery = null;
+          const entries = (data && data.entries) || [];
+          for (const e of entries.slice(-5)) addProgressLine(e.msg, e.type === 'done' ? 'done' : e.type === 'error' ? 'error' : '');
+          const failed = (hadError || entries.some((e) => e.type === 'error')) && !entries.some((e) => e.type === 'done');
+          finishJob(failed);
+        },
+        onGiveUp: () => {
+          jobRecovery = null;
+          addProgressLine('Lost contact with the server. Reload the page to see the latest state.', 'error');
+          document.getElementById('progressSpinner').style.display = 'none';
+          resetRefreshButton();
+        },
+      });
     }
 
     function disconnectSSE() {
