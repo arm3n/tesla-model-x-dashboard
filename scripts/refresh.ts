@@ -270,145 +270,147 @@ export async function refresh(
   const scraperTimings: { scraper: ScraperDef; startMs: number }[] =
     activescrapers.map((s) => ({ scraper: s, startMs: Date.now() }));
 
-  const results = await Promise.allSettled(
-    scraperTimings.map(({ scraper }) => {
-      onScraperStatus?.(scraper.name, { status: "running", count: 0, startedAt: Date.now() });
-      return withTimeout(
-        async (partialResults, isSettled) => {
-          // After a timeout the scraper may keep running; its late progress
-          // must not turn the final status back into "running".
-          const r = await scraper.fn(
-            (msg) => {
-              log(msg);
-              if (!isSettled()) onScraperStatus?.(scraper.name, { status: "running", count: partialResults.length, startedAt: 0, message: msg });
-            },
-            (batch) => {
-              // Push streaming results into shared array as they arrive (timeout safety)
-              partialResults.push(...batch);
-              if (!isSettled()) onScraperStatus?.(scraper.name, { status: "running", count: partialResults.length, startedAt: 0 });
-            },
-          );
-          // Push remaining results that weren't streamed (fetch-based scrapers)
-          if (partialResults.length === 0) {
-            partialResults.push(...r);
-          }
-          log(`${scraper.name}: ${r.length} listings found`);
-          return r;
-        },
-        scraper.name,
-        scraper.timeout,
-        log,
-        onScraperStatus,
-      );
-    })
-  );
-
-  const stats: RefreshStats = {
-    marketcheck: 0,
-    autoDev: 0,
-    tesla: 0,
-    autotrader: 0,
-    truecar: 0,
-    edmunds: 0,
-    ebay: 0,
-    carsCom: 0,
-    carGurus: 0,
-    total: 0,
-    filtered: 0,
-  };
-
-  const allRaw: RawListing[] = [];
-  const rawByScraper: { scraper: ScraperDef; raw: RawListing[]; durationMs: number; status: ScraperOutcome; error?: string }[] = [];
-
-  for (let i = 0; i < scraperTimings.length; i++) {
-    const result = results[i]!;
-    const { scraper, startMs } = scraperTimings[i]!;
-
-    if (result.status === "fulfilled") {
-      const { results: scraperResults, outcome, error, endMs } = result.value;
-      const durationMs = endMs - startMs;
-      stats[scraper.key] = scraperResults.length;
-      allRaw.push(...scraperResults);
-      rawByScraper.push({ scraper, raw: scraperResults, durationMs, status: outcome, error });
-    } else {
-      const durationMs = Date.now() - startMs;
-      const errMsg = String(result.reason).slice(0, 500);
-      log(`${scraper.name} failed: ${errMsg.slice(0, 100)}`);
-      rawByScraper.push({ scraper, raw: [], durationMs, status: "error", error: errMsg });
-    }
-  }
-  for (const scraper of disabledSelected) {
-    rawByScraper.push({ scraper, raw: [], durationMs: 0, status: "disabled", error: disabledReason(scraper)! });
-  }
-
-  log(`Normalizing ${allRaw.length} raw listings...`);
-
-  const existing = getExistingListingsMap();
-  const normalized = await normalize(allRaw, existing);
-  stats.total = normalized.length;
-  log(`${normalized.length} unique listings after deduplication`);
-
-  // Every Model X trim is stored; trim comes from the VIN (Plaid / Long Range)
-  log(trimSummary(normalized));
-
-  // Nothing is deactivated: cars not seen in this run simply keep their old
-  // lastSeen and drop out of the default view after SEEN_WINDOW_DAYS.
-  if (normalized.length > 0) {
-    log("Saving to database...");
-    upsertListings(normalized);
-
-    // Fill blanks from cached enrichment data (dealer site data)
-    applyEnrichmentCache();
-
-    // Re-apply manual field overrides (user edits persist across refreshes)
-    applyListingOverrides();
-  } else {
-    log("No listings returned; database left unchanged.");
-  }
-
-  // Filtered count comes from the final rows, using the dashboard's own filter
-  const filteredVins = new Set(getFilteredListings().map(l => l.vin.toUpperCase()));
-  stats.filtered = filteredVins.size;
-  log(`${stats.filtered} listings match the dashboard filter`);
-
-  // Per-source dedup count: VINs whose winning record came from that source
-  const dedupBySource: Record<string, number> = {};
-  for (const l of normalized) dedupBySource[l.source] = (dedupBySource[l.source] || 0) + 1;
-
-  // Write scraper logs
-  const ts = new Date().toISOString();
-  for (const entry of rawByScraper) {
-    const sourceName = SOURCE_NAME_MAP[entry.scraper.key] || entry.scraper.key;
-    // Filtered count: only VINs this source returned in this run
-    const returned = new Set(entry.raw.map(r => String(r.vin).toUpperCase()));
-    let filteredCount = 0;
-    for (const v of returned) if (filteredVins.has(v)) filteredCount++;
-    insertScraperLog({
-      refreshId,
-      source: entry.scraper.name,
-      status: entry.status,
-      rawCount: entry.raw.length,
-      dedupedCount: entry.status === "disabled" ? 0 : dedupBySource[sourceName] || 0,
-      filteredCount,
-      errorMessage: entry.error ?? null,
-      durationMs: entry.durationMs,
-      timestamp: ts,
-      type: "refresh",
-    });
-  }
-
-  const elapsed = ((Date.now() - start) / 1000).toFixed(1);
-  log(`Refresh complete in ${elapsed}s`);
-
-  // Results are saved; now wait until every source has really stopped, so the
-  // server does not free the job while a timed-out source still runs.
+  // Every started source's own run. The job ends only when all of them have
+  // really stopped, also when saving fails: the server frees the job slot as
+  // soon as this function returns or throws.
   const runs: { name: string; work: Promise<void> }[] = [];
-  results.forEach((r, i) => {
-    if (r.status === "fulfilled") runs.push({ name: scraperTimings[i]!.scraper.name, work: r.value.work });
-  });
-  await waitForSources(runs, log, options.drainWarnMs);
+  try {
+    const results = await Promise.allSettled(
+      scraperTimings.map(({ scraper }) => {
+        onScraperStatus?.(scraper.name, { status: "running", count: 0, startedAt: Date.now() });
+        const p = withTimeout(
+          async (partialResults, isSettled) => {
+            // After a timeout the scraper may keep running; its late progress
+            // must not turn the final status back into "running".
+            const r = await scraper.fn(
+              (msg) => {
+                log(msg);
+                if (!isSettled()) onScraperStatus?.(scraper.name, { status: "running", count: partialResults.length, startedAt: 0, message: msg });
+              },
+              (batch) => {
+                // Push streaming results into shared array as they arrive (timeout safety)
+                partialResults.push(...batch);
+                if (!isSettled()) onScraperStatus?.(scraper.name, { status: "running", count: partialResults.length, startedAt: 0 });
+              },
+            );
+            // Push remaining results that weren't streamed (fetch-based scrapers)
+            if (partialResults.length === 0) {
+              partialResults.push(...r);
+            }
+            log(`${scraper.name}: ${r.length} listings found`);
+            return r;
+          },
+          scraper.name,
+          scraper.timeout,
+          log,
+          onScraperStatus,
+        );
+        runs.push({ name: scraper.name, work: p.then((r) => r.work, () => undefined) });
+        return p;
+      })
+    );
 
-  return stats;
+    const stats: RefreshStats = {
+      marketcheck: 0,
+      autoDev: 0,
+      tesla: 0,
+      autotrader: 0,
+      truecar: 0,
+      edmunds: 0,
+      ebay: 0,
+      carsCom: 0,
+      carGurus: 0,
+      total: 0,
+      filtered: 0,
+    };
+
+    const allRaw: RawListing[] = [];
+    const rawByScraper: { scraper: ScraperDef; raw: RawListing[]; durationMs: number; status: ScraperOutcome; error?: string }[] = [];
+
+    for (let i = 0; i < scraperTimings.length; i++) {
+      const result = results[i]!;
+      const { scraper, startMs } = scraperTimings[i]!;
+
+      if (result.status === "fulfilled") {
+        const { results: scraperResults, outcome, error, endMs } = result.value;
+        const durationMs = endMs - startMs;
+        stats[scraper.key] = scraperResults.length;
+        allRaw.push(...scraperResults);
+        rawByScraper.push({ scraper, raw: scraperResults, durationMs, status: outcome, error });
+      } else {
+        const durationMs = Date.now() - startMs;
+        const errMsg = String(result.reason).slice(0, 500);
+        log(`${scraper.name} failed: ${errMsg.slice(0, 100)}`);
+        rawByScraper.push({ scraper, raw: [], durationMs, status: "error", error: errMsg });
+      }
+    }
+    for (const scraper of disabledSelected) {
+      rawByScraper.push({ scraper, raw: [], durationMs: 0, status: "disabled", error: disabledReason(scraper)! });
+    }
+
+    log(`Normalizing ${allRaw.length} raw listings...`);
+
+    const existing = getExistingListingsMap();
+    const normalized = await normalize(allRaw, existing);
+    stats.total = normalized.length;
+    log(`${normalized.length} unique listings after deduplication`);
+
+    // Every Model X trim is stored; trim comes from the VIN (Plaid / Long Range)
+    log(trimSummary(normalized));
+
+    // Nothing is deactivated: cars not seen in this run simply keep their old
+    // lastSeen and drop out of the default view after SEEN_WINDOW_DAYS.
+    if (normalized.length > 0) {
+      log("Saving to database...");
+      upsertListings(normalized);
+
+      // Fill blanks from cached enrichment data (dealer site data)
+      applyEnrichmentCache();
+
+      // Re-apply manual field overrides (user edits persist across refreshes)
+      applyListingOverrides();
+    } else {
+      log("No listings returned; database left unchanged.");
+    }
+
+    // Filtered count comes from the final rows, using the dashboard's own filter
+    const filteredVins = new Set(getFilteredListings().map(l => l.vin.toUpperCase()));
+    stats.filtered = filteredVins.size;
+    log(`${stats.filtered} listings match the dashboard filter`);
+
+    // Per-source dedup count: VINs whose winning record came from that source
+    const dedupBySource: Record<string, number> = {};
+    for (const l of normalized) dedupBySource[l.source] = (dedupBySource[l.source] || 0) + 1;
+
+    // Write scraper logs
+    const ts = new Date().toISOString();
+    for (const entry of rawByScraper) {
+      const sourceName = SOURCE_NAME_MAP[entry.scraper.key] || entry.scraper.key;
+      // Filtered count: only VINs this source returned in this run
+      const returned = new Set(entry.raw.map(r => String(r.vin).toUpperCase()));
+      let filteredCount = 0;
+      for (const v of returned) if (filteredVins.has(v)) filteredCount++;
+      insertScraperLog({
+        refreshId,
+        source: entry.scraper.name,
+        status: entry.status,
+        rawCount: entry.raw.length,
+        dedupedCount: entry.status === "disabled" ? 0 : dedupBySource[sourceName] || 0,
+        filteredCount,
+        errorMessage: entry.error ?? null,
+        durationMs: entry.durationMs,
+        timestamp: ts,
+        type: "refresh",
+      });
+    }
+
+    const elapsed = ((Date.now() - start) / 1000).toFixed(1);
+    log(`Refresh complete in ${elapsed}s`);
+
+    return stats;
+  } finally {
+    await waitForSources(runs, log, options.drainWarnMs);
+  }
 }
 
 export type EdmundsVdpRunner = (
@@ -466,190 +468,193 @@ export async function refreshVins(
   const edmundsNotFound = new Set<string>();
   const logEntries: { scraper: string; sourceKey: string; requested: string[]; raw: RawListing[]; status: ScraperOutcome; durationMs: number; error?: string }[] = [];
   const sourceRuns: { name: string; work: Promise<void> }[] = [];
+  try {
 
-  // VINs asked of a disabled source, and of any source that is not disabled
-  const disabledRequested = new Set<string>();
-  const enabledRequested = new Set<string>();
+    // VINs asked of a disabled source, and of any source that is not disabled
+    const disabledRequested = new Set<string>();
+    const enabledRequested = new Set<string>();
 
-  // Initialize scraper statuses (a disabled source gets only its "disabled" status)
-  for (const [sourceKey] of bySource) {
-    const scraper = allScrapers.find((s) => s.key === sourceKey);
-    if (scraper && disabledReason(scraper) !== null) continue;
-    const name = scraper?.name ?? sourceKey;
-    onScraperStatus?.(name, { status: "pending", count: 0, startedAt: Date.now() });
-  }
-
-  for (const [sourceKey, sourceVins] of bySource) {
-    const scraper = allScrapers.find((s) => s.key === sourceKey);
-    const name = scraper?.name ?? sourceKey;
-    const requested = sourceVins.map((v) => v.vin);
-    const startMs = Date.now();
-
-    // A disabled source is checked first, before any run and before the Edmunds branch
-    const reason = scraper ? disabledReason(scraper) : null;
-    if (reason !== null) {
-      log(`[${name}] Disabled: ${reason}. Skipped ${requested.length} VIN(s).`);
-      onScraperStatus?.(name, { status: "disabled", count: 0, startedAt: startMs, message: reason });
-      logEntries.push({ scraper: name, sourceKey, requested, raw: [], status: "disabled", durationMs: 0, error: reason });
-      for (const v of requested) disabledRequested.add(v.toUpperCase());
-      continue;
+    // Initialize scraper statuses (a disabled source gets only its "disabled" status)
+    for (const [sourceKey] of bySource) {
+      const scraper = allScrapers.find((s) => s.key === sourceKey);
+      if (scraper && disabledReason(scraper) !== null) continue;
+      const name = scraper?.name ?? sourceKey;
+      onScraperStatus?.(name, { status: "pending", count: 0, startedAt: Date.now() });
     }
-    for (const v of requested) enabledRequested.add(v.toUpperCase());
-    onScraperStatus?.(name, { status: "running", count: 0, startedAt: startMs });
 
-    if (sourceKey === "edmunds") {
-      // Per-VIN Edmunds scrape via nodriver (bypasses Akamai)
-      log(`[Edmunds] Re-scraping ${sourceVins.length} VIN(s) via VDP...`);
-      let vdpCount = 0;
-      const vinSet = new Set(requested.map((v) => v.toUpperCase()));
-      try {
-        const vdp = await edmundsVdp(sourceVins, (msg) => {
-          log(msg);
-          if (msg.includes("Got data for")) {
-            vdpCount++;
-            onScraperStatus?.(name, { status: "running", count: vdpCount, startedAt: startMs });
-          }
-        });
-        // Keep only rows for exactly the VINs that were asked about
-        const sourceRaw = vdp.listings.filter((r) => vinSet.has(String(r.vin).toUpperCase()));
-        allRaw.push(...sourceRaw);
-        for (const [vin, outcome] of vdp.outcomes) {
-          if (outcome === "not_found" && vinSet.has(vin.toUpperCase())) edmundsNotFound.add(vin.toUpperCase());
-        }
-        const durationMs = Date.now() - startMs;
-        // A VIN the fetcher never answered (blocked or unchecked) makes the run
-        // incomplete; a timeout or failed run says so first.
-        const byVin = new Map([...vdp.outcomes].map(([v, o]) => [v.toUpperCase(), o] as const));
-        const notChecked = [...vinSet].filter((v) => {
-          const o = byVin.get(v);
-          return o !== "found" && o !== "not_found";
-        }).length;
-        let status: ScraperOutcome;
-        let reason: string | undefined;
-        if (vdp.timedOut) { status = "timeout"; reason = vdp.error ?? "Timed out"; }
-        else if (vdp.error) { status = "error"; reason = vdp.error; }
-        else if (notChecked > 0) { status = "incomplete"; reason = `${notChecked} of ${vinSet.size} VINs not checked`; }
-        else status = sourceRaw.length > 0 ? "success" : "empty";
-        const progress = status === "success" || status === "empty" ? "done" : status;
-        onScraperStatus?.(name, { status: progress, count: sourceRaw.length, startedAt: startMs, finishedAt: Date.now(), message: reason });
-        logEntries.push({ scraper: name, sourceKey, requested, raw: sourceRaw, status, durationMs, error: reason });
-        log(`[Edmunds] VDP re-scrape: ${sourceRaw.length}/${sourceVins.length} VIN(s) updated`);
-      } catch (err) {
-        const durationMs = Date.now() - startMs;
-        onScraperStatus?.(name, { status: "error", count: 0, startedAt: startMs, finishedAt: Date.now(), message: String(err).slice(0, 200) });
-        logEntries.push({ scraper: name, sourceKey, requested, raw: [], status: "error", durationMs, error: String(err).slice(0, 200) });
-        log(`[Edmunds] VDP error: ${err}`);
-      }
-    } else {
-      if (!scraper) {
-        log(`Unknown source: ${sourceKey}`);
-        onScraperStatus?.(name, { status: "error", count: 0, startedAt: startMs, finishedAt: Date.now(), message: "Unknown source" });
-        logEntries.push({ scraper: name, sourceKey, requested, raw: [], status: "error", durationMs: Date.now() - startMs, error: "Unknown source" });
+    for (const [sourceKey, sourceVins] of bySource) {
+      const scraper = allScrapers.find((s) => s.key === sourceKey);
+      const name = scraper?.name ?? sourceKey;
+      const requested = sourceVins.map((v) => v.vin);
+      const startMs = Date.now();
+
+      // A disabled source is checked first, before any run and before the Edmunds branch
+      const reason = scraper ? disabledReason(scraper) : null;
+      if (reason !== null) {
+        log(`[${name}] Disabled: ${reason}. Skipped ${requested.length} VIN(s).`);
+        onScraperStatus?.(name, { status: "disabled", count: 0, startedAt: startMs, message: reason });
+        logEntries.push({ scraper: name, sourceKey, requested, raw: [], status: "disabled", durationMs: 0, error: reason });
+        for (const v of requested) disabledRequested.add(v.toUpperCase());
         continue;
       }
-      log(`[${scraper.name}] Running scraper for ${sourceVins.length} VIN(s)...`);
-      const vinSet = new Set(requested.map((v) => v.toUpperCase()));
-      const run = await withTimeout(
-        async (partialResults) => {
-          const r = await scraper.fn(log, (batch) => { partialResults.push(...batch); });
-          if (partialResults.length === 0) partialResults.push(...r);
-          return r;
-        },
-        scraper.name,
-        scraper.timeout,
-        log,
-      );
-      sourceRuns.push({ name: scraper.name, work: run.work });
-      const matched = run.results.filter((r) => vinSet.has(String(r.vin).toUpperCase()));
-      allRaw.push(...matched);
-      const durationMs = run.endMs - startMs;
-      const status: ScraperOutcome = run.outcome === "success" && matched.length === 0 ? "empty" : run.outcome;
-      onScraperStatus?.(name, {
-        status: run.outcome === "error" || run.outcome === "timeout" || run.outcome === "incomplete" ? run.outcome : "done",
-        count: matched.length, startedAt: startMs, finishedAt: Date.now(), message: run.error,
-      });
-      logEntries.push({ scraper: name, sourceKey, requested, raw: matched, status, durationMs, error: run.error });
-      log(`[${scraper.name}] Found ${matched.length}/${sourceVins.length} requested VIN(s)`);
+      for (const v of requested) enabledRequested.add(v.toUpperCase());
+      onScraperStatus?.(name, { status: "running", count: 0, startedAt: startMs });
+
+      if (sourceKey === "edmunds") {
+        // Per-VIN Edmunds scrape via nodriver (bypasses Akamai)
+        log(`[Edmunds] Re-scraping ${sourceVins.length} VIN(s) via VDP...`);
+        let vdpCount = 0;
+        const vinSet = new Set(requested.map((v) => v.toUpperCase()));
+        try {
+          const vdp = await edmundsVdp(sourceVins, (msg) => {
+            log(msg);
+            if (msg.includes("Got data for")) {
+              vdpCount++;
+              onScraperStatus?.(name, { status: "running", count: vdpCount, startedAt: startMs });
+            }
+          });
+          // Keep only rows for exactly the VINs that were asked about
+          const sourceRaw = vdp.listings.filter((r) => vinSet.has(String(r.vin).toUpperCase()));
+          allRaw.push(...sourceRaw);
+          for (const [vin, outcome] of vdp.outcomes) {
+            if (outcome === "not_found" && vinSet.has(vin.toUpperCase())) edmundsNotFound.add(vin.toUpperCase());
+          }
+          const durationMs = Date.now() - startMs;
+          // A VIN the fetcher never answered (blocked or unchecked) makes the run
+          // incomplete; a timeout or failed run says so first.
+          const byVin = new Map([...vdp.outcomes].map(([v, o]) => [v.toUpperCase(), o] as const));
+          const notChecked = [...vinSet].filter((v) => {
+            const o = byVin.get(v);
+            return o !== "found" && o !== "not_found";
+          }).length;
+          let status: ScraperOutcome;
+          let reason: string | undefined;
+          if (vdp.timedOut) { status = "timeout"; reason = vdp.error ?? "Timed out"; }
+          else if (vdp.error) { status = "error"; reason = vdp.error; }
+          else if (notChecked > 0) { status = "incomplete"; reason = `${notChecked} of ${vinSet.size} VINs not checked`; }
+          else status = sourceRaw.length > 0 ? "success" : "empty";
+          const progress = status === "success" || status === "empty" ? "done" : status;
+          onScraperStatus?.(name, { status: progress, count: sourceRaw.length, startedAt: startMs, finishedAt: Date.now(), message: reason });
+          logEntries.push({ scraper: name, sourceKey, requested, raw: sourceRaw, status, durationMs, error: reason });
+          log(`[Edmunds] VDP re-scrape: ${sourceRaw.length}/${sourceVins.length} VIN(s) updated`);
+        } catch (err) {
+          const durationMs = Date.now() - startMs;
+          onScraperStatus?.(name, { status: "error", count: 0, startedAt: startMs, finishedAt: Date.now(), message: String(err).slice(0, 200) });
+          logEntries.push({ scraper: name, sourceKey, requested, raw: [], status: "error", durationMs, error: String(err).slice(0, 200) });
+          log(`[Edmunds] VDP error: ${err}`);
+        }
+      } else {
+        if (!scraper) {
+          log(`Unknown source: ${sourceKey}`);
+          onScraperStatus?.(name, { status: "error", count: 0, startedAt: startMs, finishedAt: Date.now(), message: "Unknown source" });
+          logEntries.push({ scraper: name, sourceKey, requested, raw: [], status: "error", durationMs: Date.now() - startMs, error: "Unknown source" });
+          continue;
+        }
+        log(`[${scraper.name}] Running scraper for ${sourceVins.length} VIN(s)...`);
+        const vinSet = new Set(requested.map((v) => v.toUpperCase()));
+        const run = await withTimeout(
+          async (partialResults) => {
+            const r = await scraper.fn(log, (batch) => { partialResults.push(...batch); });
+            if (partialResults.length === 0) partialResults.push(...r);
+            return r;
+          },
+          scraper.name,
+          scraper.timeout,
+          log,
+        );
+        sourceRuns.push({ name: scraper.name, work: run.work });
+        const matched = run.results.filter((r) => vinSet.has(String(r.vin).toUpperCase()));
+        allRaw.push(...matched);
+        const durationMs = run.endMs - startMs;
+        const status: ScraperOutcome = run.outcome === "success" && matched.length === 0 ? "empty" : run.outcome;
+        onScraperStatus?.(name, {
+          status: run.outcome === "error" || run.outcome === "timeout" || run.outcome === "incomplete" ? run.outcome : "done",
+          count: matched.length, startedAt: startMs, finishedAt: Date.now(), message: run.error,
+        });
+        logEntries.push({ scraper: name, sourceKey, requested, raw: matched, status, durationMs, error: run.error });
+        log(`[${scraper.name}] Found ${matched.length}/${sourceVins.length} requested VIN(s)`);
+      }
     }
-  }
 
-  // One outcome per VIN. A sighting from any source wins over an Edmunds not_found.
-  const foundVins = new Set(allRaw.map(r => String(r.vin).toUpperCase()));
-  const outcomes = new Map<string, RecheckOutcome>();
-  for (const v of vins) {
-    const key = v.vin.toUpperCase();
-    outcomes.set(v.vin, foundVins.has(key) ? "found" : edmundsNotFound.has(key) ? "not_found" : "unchecked");
-  }
-  // Unchecked only because the one source asked about it is disabled
-  const isSkipped = (vin: string) => {
-    const key = vin.toUpperCase();
-    return outcomes.get(vin) === "unchecked" && disabledRequested.has(key) && !enabledRequested.has(key);
-  };
-  const disabledVins = [...new Set([...outcomes.keys()].filter(isSkipped))];
-  for (const [vin, outcome] of outcomes) {
-    const label = outcome === "found" ? "found"
-      : outcome === "not_found" ? "no Edmunds results (re-check note added)"
-      : isSkipped(vin) ? "skipped (source disabled, unchecked)"
-      : "not found (unchecked)";
-    log(`[rescrape] ${vin}: ${label}`);
-  }
-
-  let updated = 0;
-  if (allRaw.length > 0) {
-    // Normalize and upsert (every trim)
-    const existing = getExistingListingsMap();
-    const normalized = await normalize(allRaw, existing);
-    log(`Upserting ${normalized.length} listing(s)...`);
-    if (normalized.length > 0) {
-      upsertListings(normalized);
-      applyEnrichmentCache();
-      applyListingOverrides();
+    // One outcome per VIN. A sighting from any source wins over an Edmunds not_found.
+    const foundVins = new Set(allRaw.map(r => String(r.vin).toUpperCase()));
+    const outcomes = new Map<string, RecheckOutcome>();
+    for (const v of vins) {
+      const key = v.vin.toUpperCase();
+      outcomes.set(v.vin, foundVins.has(key) ? "found" : edmundsNotFound.has(key) ? "not_found" : "unchecked");
     }
-    updated = normalized.length;
-  } else {
-    log("No results to update.");
-  }
+    // Unchecked only because the one source asked about it is disabled
+    const isSkipped = (vin: string) => {
+      const key = vin.toUpperCase();
+      return outcomes.get(vin) === "unchecked" && disabledRequested.has(key) && !enabledRequested.has(key);
+    };
+    const disabledVins = [...new Set([...outcomes.keys()].filter(isSkipped))];
+    for (const [vin, outcome] of outcomes) {
+      const label = outcome === "found" ? "found"
+        : outcome === "not_found" ? "no Edmunds results (re-check note added)"
+        : isSkipped(vin) ? "skipped (source disabled, unchecked)"
+        : "not found (unchecked)";
+      log(`[rescrape] ${vin}: ${label}`);
+    }
 
-  // Dated re-check note: set only on an Edmunds not_found, cleared on any sighting.
-  const noted = [...outcomes].filter(([, o]) => o === "not_found").map(([v]) => v);
-  const seen = [...outcomes].filter(([, o]) => o === "found").map(([v]) => v);
-  markPossiblySold(noted);
-  clearPossiblySold(seen);
-
-  // Write scraper logs (one per source); unchecked VINs are listed in the message
-  const ts = new Date().toISOString();
-  for (const entry of logEntries) {
-    const found = new Set(entry.raw.map(r => String(r.vin).toUpperCase()));
-    const notFound = entry.requested.filter(v => !found.has(v.toUpperCase()) && outcomes.get(v) === "not_found");
-    const unchecked = entry.requested.filter(v => !found.has(v.toUpperCase()) && outcomes.get(v) !== "not_found");
-    const parts: string[] = [];
-    if (entry.error) parts.push(entry.error);
-    if (entry.status === "disabled") {
-      // Nothing was asked of this source; list the VINs it would have checked that are still unchecked
-      const skipped = entry.requested.filter(v => outcomes.get(v) === "unchecked");
-      if (skipped.length > 0) parts.push(`skipped (source disabled, unchecked): ${skipped.join(", ")}`);
+    let updated = 0;
+    if (allRaw.length > 0) {
+      // Normalize and upsert (every trim)
+      const existing = getExistingListingsMap();
+      const normalized = await normalize(allRaw, existing);
+      log(`Upserting ${normalized.length} listing(s)...`);
+      if (normalized.length > 0) {
+        upsertListings(normalized);
+        applyEnrichmentCache();
+        applyListingOverrides();
+      }
+      updated = normalized.length;
     } else {
-      if (notFound.length > 0) parts.push(`no Edmunds results (re-check note): ${notFound.join(", ")}`);
-      if (unchecked.length > 0) parts.push(`not found (unchecked): ${unchecked.join(", ")}`);
+      log("No results to update.");
     }
-    insertScraperLog({
-      refreshId: rescrapeId,
-      source: entry.scraper,
-      status: entry.status,
-      rawCount: entry.raw.length,
-      dedupedCount: entry.raw.length, // rescrape targets specific VINs, no dedup
-      filteredCount: entry.raw.length,
-      errorMessage: parts.length > 0 ? parts.join("; ") : null,
-      durationMs: entry.durationMs,
-      timestamp: ts,
-      type: "rescrape",
-    });
+
+    // Dated re-check note: set only on an Edmunds not_found, cleared on any sighting.
+    const noted = [...outcomes].filter(([, o]) => o === "not_found").map(([v]) => v);
+    const seen = [...outcomes].filter(([, o]) => o === "found").map(([v]) => v);
+    markPossiblySold(noted);
+    clearPossiblySold(seen);
+
+    // Write scraper logs (one per source); unchecked VINs are listed in the message
+    const ts = new Date().toISOString();
+    for (const entry of logEntries) {
+      const found = new Set(entry.raw.map(r => String(r.vin).toUpperCase()));
+      const notFound = entry.requested.filter(v => !found.has(v.toUpperCase()) && outcomes.get(v) === "not_found");
+      const unchecked = entry.requested.filter(v => !found.has(v.toUpperCase()) && outcomes.get(v) !== "not_found");
+      const parts: string[] = [];
+      if (entry.error) parts.push(entry.error);
+      if (entry.status === "disabled") {
+        // Nothing was asked of this source; list the VINs it would have checked that are still unchecked
+        const skipped = entry.requested.filter(v => outcomes.get(v) === "unchecked");
+        if (skipped.length > 0) parts.push(`skipped (source disabled, unchecked): ${skipped.join(", ")}`);
+      } else {
+        if (notFound.length > 0) parts.push(`no Edmunds results (re-check note): ${notFound.join(", ")}`);
+        if (unchecked.length > 0) parts.push(`not found (unchecked): ${unchecked.join(", ")}`);
+      }
+      insertScraperLog({
+        refreshId: rescrapeId,
+        source: entry.scraper,
+        status: entry.status,
+        rawCount: entry.raw.length,
+        dedupedCount: entry.raw.length, // rescrape targets specific VINs, no dedup
+        filteredCount: entry.raw.length,
+        errorMessage: parts.length > 0 ? parts.join("; ") : null,
+        durationMs: entry.durationMs,
+        timestamp: ts,
+        type: "rescrape",
+      });
+    }
+
+    return { updated, outcomes, disabledVins };
+  } finally {
+    // As in refresh(): the job ends only when every started source has really
+    // stopped, also when saving fails.
+    await waitForSources(sourceRuns, log, options.drainWarnMs);
   }
-
-  // As in refresh(): the job ends only when every source has really stopped.
-  await waitForSources(sourceRuns, log, options.drainWarnMs);
-
-  return { updated, outcomes, disabledVins };
 }
 
 // Run directly

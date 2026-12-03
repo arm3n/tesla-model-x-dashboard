@@ -183,6 +183,61 @@ describe("a timed-out source keeps the job open until it stops", () => {
     expect(done).toBe(true);
   });
 
+  test("a database error after the sources ran: refresh() still waits for the timed-out source before it throws", async () => {
+    const gate = deferred();
+    let settled = false;
+    const scraper: ScraperDef = { name: "Slow", key: "tesla", timeout: 30, fn: async () => { await gate.promise; return []; } };
+    const p = refresh(() => {}, undefined, undefined, { scrapers: [scraper] });
+    p.then(() => { settled = true; }, () => { settled = true; });
+    getDb().exec("PRAGMA query_only = ON"); // every later write throws
+    try {
+      await Bun.sleep(150);
+      expect(settled).toBe(false);
+      gate.resolve();
+      await expect(p).rejects.toThrow();
+    } finally {
+      getDb().exec("PRAGMA query_only = OFF");
+    }
+  });
+
+  test("a database error after the sources ran: refreshVins() still waits for the timed-out source before it throws", async () => {
+    const gate = deferred();
+    let settled = false;
+    const scraper: ScraperDef = { name: "Slow", key: "tesla", timeout: 30, fn: async () => { await gate.promise; return []; } };
+    const p = refreshVins([{ vin: "7SAXCBE60RF000001", year: 2024, source: "tesla" }], () => {}, undefined, { scrapers: [scraper] });
+    p.then(() => { settled = true; }, () => { settled = true; });
+    getDb().exec("PRAGMA query_only = ON");
+    try {
+      await Bun.sleep(150);
+      expect(settled).toBe(false);
+      gate.resolve();
+      await expect(p).rejects.toThrow();
+    } finally {
+      getDb().exec("PRAGMA query_only = OFF");
+    }
+  });
+
+  test("through the server: after a database error the job stays taken (409) until the timed-out source stops", async () => {
+    const gate = deferred();
+    const scraper: ScraperDef = { name: "Slow", key: "tesla", timeout: 30, fn: async () => { await gate.promise; return []; } };
+    const h = createFetchHandler({
+      refresh: ((onP: any, src: any, onS: any) => refresh(onP, src, onS, { scrapers: [scraper] })) as any,
+      refreshVins: notCalled as any, runEnrichment: notCalled as any, runEnrichmentForVins: notCalled as any,
+    });
+    expect((await h(new Request("http://localhost/api/refresh", { method: "POST" }))).status).toBe(200);
+    getDb().exec("PRAGMA query_only = ON");
+    try {
+      await Bun.sleep(200); // past the 30 ms ceiling; saving has failed by now
+      expect((await progress(h)).inProgress).toBe(true);
+      expect((await h(new Request("http://localhost/api/refresh", { method: "POST" }))).status).toBe(409);
+      gate.resolve();
+      for (let i = 0; i < 200 && (await progress(h)).inProgress; i++) await Bun.sleep(5);
+      expect((await progress(h)).inProgress).toBe(false);
+    } finally {
+      getDb().exec("PRAGMA query_only = OFF");
+    }
+  });
+
   test("nothing is logged when every source has already stopped", async () => {
     const logs: string[] = [];
     await waitForSources([{ name: "A", work: Promise.resolve() }], (m) => logs.push(m), 30);
