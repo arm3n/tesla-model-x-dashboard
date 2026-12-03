@@ -1,6 +1,6 @@
 # Tesla Model X HW4 Dashboard
 
-A local dashboard that collects used Tesla Model X Plaid listings from 9 sources and identifies HW4 candidates from the VIN. The default view applies the filters listed under Smart Filtering; some unknown values pass.
+A local dashboard that collects used Tesla Model X listings (every trim) from 9 sources and identifies HW4 candidates from the VIN. The default view applies the filters listed under Smart Filtering; some unknown values pass.
 
 ![Dashboard](docs/screenshot-dashboard.png)
 
@@ -9,7 +9,7 @@ A local dashboard that collects used Tesla Model X Plaid listings from 9 sources
 ## Features
 
 ### Multi-Source Aggregation
-Pulls listings from **9 sources** and deduplicates them by VIN. Every source searches model years 2023-2027 (`src/scraper/model-years.ts`), and several also limit mileage, price or trim in their own search, so **Show all listings** is limited to what those searches return.
+Pulls listings from **9 sources** and deduplicates them by VIN. Every source searches model years 2023-2027 (`src/scraper/model-years.ts`), and several also limit mileage or price in their own search (none limits the trim: Cars.com, Edmunds and the others search every Model X trim), so **Show all listings** is limited to what those searches return.
 
 | Source | Method | Notes |
 |--------|--------|-------|
@@ -36,17 +36,15 @@ Sites change and block scrapers. Each refresh logs every source's row count and 
 - **Trim** decoded from VIN position 8 (Long Range vs Plaid)
 - **Tesla option codes** parsed when available: they can confirm HW4, or rule it out when the VIN does not confirm it, and fill in exterior color, interior color and seat count when the listing does not give them
 
-### Plaid Only
+### All Trims
 
-The dashboard keeps Model X **Plaid** listings only. A refresh drops listings whose trim is known and not Plaid. At every server start, Model X listings whose VIN does not say Plaid (position 8 is not 6) are deleted from the database (listings, price history and enrichment cache). Favorites, exclusions and overrides are kept.
+Every Model X trim is kept and shown. The trim comes from the VIN (position 8: 5 = Long Range, 6 = Plaid) and is shown in the **Trim** column, where it can be filtered. Nothing is deleted at server start.
 
 ### Smart Filtering
 
-The default view shows a listing only if all of these hold:
+The default view shows a listing only if all of these hold (every trim and every interior color pass):
 - HW4 status is confirmed, likely, uncertain or ask dealer
-- Interior is not black (black, ebony, charcoal, onyx, "blk"); two-tones with a light color, such as "Black and White", pass, and an unknown interior passes
 - 6 seats, or seat count unknown
-- Plaid, or trim unknown
 - Price $1,000-$85,000 (a missing price hides the listing)
 - Mileage 50,000 or less (unknown mileage passes)
 - Title is not branded (salvage, rebuilt, flood, lemon, junk, parts only, certificate of destruction, non-repairable, branded); an unknown title passes
@@ -63,6 +61,7 @@ Toggle **Show all listings** to see every active listing in the database, includ
 - **Favorite/star** listings to pin them to the top
 - **Exclude** listings with optional reason (e.g., "bad photos", "overpriced")
 - **Edit** a listing's fields or its link; your edits survive refreshes and can be reset
+- **Trim** column (Plaid or Long Range, from the VIN)
 - **Thumbnail images** from listing photos
 - **Direct links** to each source's listing page, plus a dealer-site link when enrichment found one
 - **Re-scrape** and **Re-enrich** for selected rows: re-check listings at their source (a listing Edmunds no longer finds gets a **SOLD?** badge; Edmunds checks each listing page, while other sources run their full search and keep only the selected VINs), or search dealer sites again
@@ -174,7 +173,7 @@ src/
                          hw4_overrides, url_overrides, listing_overrides, scraper_logs,
                          enrichment_cache, meta)
   normalize.ts           Deduplication, VIN enrichment, filtering logic
-  rules.ts               Shared rules (black interior, branded title, number parsing)
+  rules.ts               Shared rules (branded title, number parsing)
   completeness.ts        Completeness score that picks the best source for a VIN
   scraper/
     marketcheck.ts       MarketCheck REST API
