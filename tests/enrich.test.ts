@@ -323,3 +323,42 @@ describe("no key, key source and one-time purge", () => {
     expect(cacheRow().interiorColor).toBe("New");
   });
 });
+
+// ---------------------------------------------------------------------------
+describe("a failure during enrichment", () => {
+  test("waits for every running lookup before it throws, and starts no new one", async () => {
+    const A = "7SAXCBE60PF000011", B = "7SAXCBE60PF000012", C = "7SAXCBE60PF000013", D = "7SAXCBE60PF000014";
+    upsertListings([A, B, C, D].map((vin) => listing({ vin, url: `${STORED_URL}/${vin}` })));
+    let release!: () => void;
+    const gate = new Promise<void>((r) => { release = r; });
+    const fetched: string[] = [];
+    const deps: Partial<EnrichDeps> = {
+      apiKey: "test-key",
+      sleep: async () => {},
+      fetchPage: async (url): Promise<PageFetch> => {
+        fetched.push(url);
+        if (url.includes(A)) {
+          // Once B and C are in flight, make every write fail: A's save throws
+          while (!(fetched.some((u) => u.includes(B)) && fetched.some((u) => u.includes(C)))) await Bun.sleep(2);
+          getDb().exec("PRAGMA query_only = ON");
+        }
+        if (url.includes(B) || url.includes(C)) await gate;
+        return { ok: true, html: page("nothing here"), url };
+      },
+      braveSearch: async () => ({ ok: true, urls: [`${DEALER}/about`] }),
+    };
+    try {
+      let settled = false;
+      const p = runEnrichmentForVins([A, B, C, D], undefined, deps);
+      p.then(() => { settled = true; }, () => { settled = true; });
+      await Bun.sleep(100);
+      expect(fetched.some((u) => u.includes(B))).toBe(true);
+      expect(settled).toBe(false);
+      release();
+      await expect(p).rejects.toThrow();
+      expect(fetched.some((u) => u.includes(D))).toBe(false);
+    } finally {
+      getDb().exec("PRAGMA query_only = OFF");
+    }
+  });
+});

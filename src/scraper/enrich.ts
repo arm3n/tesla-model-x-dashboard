@@ -429,16 +429,27 @@ async function runFor(ctx: Ctx, list: Candidate[]): Promise<{ searched: number; 
   const limit = pLimit(ENRICH_CONCURRENCY);
   const foundVins: string[] = [];
 
-  await Promise.all(list.map(c => limit(async () => {
-    searched++;
-    const outcome = await enrichSingleVin(ctx, c, dealerDomainCache);
-    if (outcome === "found") {
-      enriched++;
-      foundVins.push(c.vin);
-      const saved = getEnrichmentDetails(c.vin);
-      if (saved) details.push(saved);
+  // One failure (for example a database write) stops new lookups from starting,
+  // but every lookup already running is waited for before the error is thrown,
+  // so the server does not free the job while requests are still in flight.
+  let failed = false;
+  let firstError: unknown;
+  await Promise.allSettled(list.map(c => limit(async () => {
+    if (failed) return;
+    try {
+      searched++;
+      const outcome = await enrichSingleVin(ctx, c, dealerDomainCache);
+      if (outcome === "found") {
+        enriched++;
+        foundVins.push(c.vin);
+        const saved = getEnrichmentDetails(c.vin);
+        if (saved) details.push(saved);
+      }
+    } catch (err) {
+      if (!failed) { failed = true; firstError = err; }
     }
   })));
+  if (failed) throw firstError;
 
   applyEnrichmentCache();
   applyListingOverrides(); // manual edits always win over enrichment
