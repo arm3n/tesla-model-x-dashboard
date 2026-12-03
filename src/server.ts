@@ -526,6 +526,10 @@ export function createFetchHandler(deps: FetchHandlerDeps): (req: Request) => Pr
         return Response.json({ error: "vins array required" }, { status: 400 });
       }
       const vinList = body.vins;
+      // Checked again after the body await: two requests can both pass the first check
+      if (refreshInProgress) {
+        return Response.json({ error: "Refresh in progress, try after it completes" }, { status: 409 });
+      }
       beginJob();
       logProgress(`Starting targeted enrichment for ${vinList.length} VINs...`);
       startEnrichment("Targeted enrichment", (onProgress) => deps.runEnrichmentForVins(vinList, onProgress));
@@ -558,6 +562,13 @@ export function createFetchHandler(deps: FetchHandlerDeps): (req: Request) => Pr
         }
       }
 
+      // Checked again after the body await: two requests can both pass the first check
+      if (refreshInProgress) {
+        return Response.json(
+          { error: "Refresh already in progress", inProgress: true },
+          { status: 409 }
+        );
+      }
       beginJob();
 
       if (vins) {

@@ -284,16 +284,28 @@ describe("eBay through refresh()", () => {
   test("page-2 search hangs past the refresh timeout: page-1 cars are saved and the log says timeout", async () => {
     const api = fakeApi(400, 200);
     let searches = 0;
+    let endHang!: () => void;
     const fetch: EbayDeps["fetch"] = async (url, init) => {
       if (url.includes("/item_summary/search") && ++searches === 2) {
-        return new Promise<Response>((_res, rej) => init?.signal?.addEventListener("abort", () => rej(new Error("aborted"))));
+        return new Promise<Response>((_res, rej) => {
+          endHang = () => rej(new Error("aborted"));
+          init?.signal?.addEventListener("abort", endHang);
+        });
       }
       return api.deps.fetch(url, init);
     };
     const shortDef: ScraperDef = { ...def({ ...api.deps, fetch }), timeout: 1500 };
-    await refresh(undefined, undefined, undefined, { scrapers: [shortDef] });
+    let returned = false;
+    const run = refresh(undefined, undefined, undefined, { scrapers: [shortDef] }).then(() => { returned = true; });
+    // Saved and logged at the 1.5 s deadline; refresh() itself waits until the hung source stops
+    for (let i = 0; i < 100 && count() < 200; i++) await Bun.sleep(30);
+    await Bun.sleep(100);
     expect(count()).toBe(200);
     expect(status().status).toBe("timeout");
+    expect(returned).toBe(false);
+    endHang();
+    await run;
+    expect(returned).toBe(true);
   });
 
   test("a null detail body through refresh(): the good car is saved and the log says error", async () => {

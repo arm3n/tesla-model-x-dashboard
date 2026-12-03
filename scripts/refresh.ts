@@ -116,8 +116,11 @@ export function withTimeout(
   ms: number,
   log: (msg: string) => void,
   onScraperStatus?: ScraperStatusCallback,
-): Promise<{ results: RawListing[]; outcome: ScraperOutcome; error?: string; endMs: number }> {
+): Promise<{ results: RawListing[]; outcome: ScraperOutcome; error?: string; endMs: number; work: Promise<void> }> {
   const partialResults: RawListing[] = [];
+  // The scraper's own run. A timeout returns before it ends; callers wait on
+  // `work` (never rejects) so the job is not freed while it still runs.
+  let work: Promise<void> = Promise.resolve();
   return new Promise((resolve) => {
     let settled = false;
     const timer = setTimeout(() => {
@@ -126,17 +129,19 @@ export function withTimeout(
         const endMs = Date.now();
         log(`[${name}] Timed out after ${ms / 1000}s — returning ${partialResults.length} partial results`);
         onScraperStatus?.(name, { status: "timeout", count: partialResults.length, startedAt: 0, finishedAt: endMs, message: `Timed out after ${ms / 1000}s` });
-        resolve({ results: [...partialResults], outcome: "timeout", error: `Timed out after ${ms / 1000}s`, endMs });
+        resolve({ results: [...partialResults], outcome: "timeout", error: `Timed out after ${ms / 1000}s`, endMs, work });
       }
     }, ms);
-    runScraper(partialResults, () => settled).then(
+    const running = runScraper(partialResults, () => settled);
+    work = running.then(() => undefined, () => undefined);
+    running.then(
       (val) => {
         if (!settled) {
           settled = true;
           clearTimeout(timer);
           const endMs = Date.now();
           onScraperStatus?.(name, { status: "done", count: val.length, startedAt: 0, finishedAt: endMs });
-          resolve({ results: val, outcome: val.length > 0 ? "success" : "empty", endMs });
+          resolve({ results: val, outcome: val.length > 0 ? "success" : "empty", endMs, work });
         }
       },
       (err) => {
@@ -148,22 +153,57 @@ export function withTimeout(
           if (err instanceof ScraperIncompleteError) {
             log(`[${name}] Incomplete: ${msg.slice(0, 200)}`);
             onScraperStatus?.(name, { status: "incomplete", count: partialResults.length, startedAt: 0, finishedAt: endMs, message: msg.slice(0, 200) });
-            resolve({ results: [...partialResults], outcome: "incomplete", error: msg, endMs });
+            resolve({ results: [...partialResults], outcome: "incomplete", error: msg, endMs, work });
             return;
           }
           if (err instanceof ScraperTimeoutError) {
             log(`[${name}] Timed out: ${msg.slice(0, 200)}`);
             onScraperStatus?.(name, { status: "timeout", count: partialResults.length, startedAt: 0, finishedAt: endMs, message: msg.slice(0, 200) });
-            resolve({ results: [...partialResults], outcome: "timeout", error: msg, endMs });
+            resolve({ results: [...partialResults], outcome: "timeout", error: msg, endMs, work });
             return;
           }
           log(`[${name}] Error: ${msg.slice(0, 200)}`);
           onScraperStatus?.(name, { status: "error", count: partialResults.length, startedAt: 0, finishedAt: endMs, message: msg.slice(0, 200) });
-          resolve({ results: [...partialResults], outcome: "error", error: msg, endMs });
+          resolve({ results: [...partialResults], outcome: "error", error: msg, endMs, work });
         }
       },
     );
   });
+}
+
+/** How long a refresh waits for timed-out sources before it logs a warning. */
+export const DRAIN_WARN_MS = 600_000;
+
+/**
+ * Wait until every source's own run has ended (no time limit). A source that
+ * timed out may still be sending requests; the job stays open until it stops,
+ * so the next refresh cannot overlap it. After `warnAfterMs` a warning names
+ * the sources still running; the wait goes on.
+ */
+export async function waitForSources(
+  runs: { name: string; work: Promise<void> }[],
+  log: (msg: string) => void,
+  warnAfterMs: number = DRAIN_WARN_MS,
+): Promise<void> {
+  const running = new Set<string>();
+  const all = runs.map(({ name, work }) => {
+    running.add(name);
+    return work.then(() => { running.delete(name); });
+  });
+  // Let runs that have already ended clear themselves first
+  await Promise.resolve();
+  await Promise.resolve();
+  if (running.size === 0) return;
+  log(`Waiting for ${running.size} source(s) to stop: ${[...running].join(", ")}`);
+  const warn = setTimeout(() => {
+    log(`Warning: still waiting after ${Math.round(warnAfterMs / 60000)} min for: ${[...running].join(", ")}. New refreshes stay blocked until they stop.`);
+  }, warnAfterMs);
+  try {
+    await Promise.all(all);
+  } finally {
+    clearTimeout(warn);
+  }
+  log("All sources stopped");
 }
 
 /** "N listings (P Plaid, L Long Range, U trim unknown)"; other trim labels count as unknown. */
@@ -176,6 +216,8 @@ export function trimSummary(listings: { trim: string }[]): string {
 export interface RefreshOptions {
   /** Scraper table to run (tests inject stubs). Defaults to SCRAPERS. */
   scrapers?: ScraperDef[];
+  /** When to warn while waiting for timed-out sources (tests). Defaults to DRAIN_WARN_MS. */
+  drainWarnMs?: number;
 }
 
 export async function refresh(
@@ -358,6 +400,14 @@ export async function refresh(
   const elapsed = ((Date.now() - start) / 1000).toFixed(1);
   log(`Refresh complete in ${elapsed}s`);
 
+  // Results are saved; now wait until every source has really stopped, so the
+  // server does not free the job while a timed-out source still runs.
+  const runs: { name: string; work: Promise<void> }[] = [];
+  results.forEach((r, i) => {
+    if (r.status === "fulfilled") runs.push({ name: scraperTimings[i]!.scraper.name, work: r.value.work });
+  });
+  await waitForSources(runs, log, options.drainWarnMs);
+
   return stats;
 }
 
@@ -374,6 +424,8 @@ export interface RefreshVinsOptions {
   scrapers?: ScraperDef[];
   /** Edmunds per-VIN runner (tests inject a stub). Defaults to scrapeEdmundsVdp. */
   edmundsVdp?: EdmundsVdpRunner;
+  /** When to warn while waiting for timed-out sources (tests). Defaults to DRAIN_WARN_MS. */
+  drainWarnMs?: number;
 }
 
 /**
@@ -413,6 +465,7 @@ export async function refreshVins(
   const allRaw: RawListing[] = [];
   const edmundsNotFound = new Set<string>();
   const logEntries: { scraper: string; sourceKey: string; requested: string[]; raw: RawListing[]; status: ScraperOutcome; durationMs: number; error?: string }[] = [];
+  const sourceRuns: { name: string; work: Promise<void> }[] = [];
 
   // VINs asked of a disabled source, and of any source that is not disabled
   const disabledRequested = new Set<string>();
@@ -506,6 +559,7 @@ export async function refreshVins(
         scraper.timeout,
         log,
       );
+      sourceRuns.push({ name: scraper.name, work: run.work });
       const matched = run.results.filter((r) => vinSet.has(String(r.vin).toUpperCase()));
       allRaw.push(...matched);
       const durationMs = run.endMs - startMs;
@@ -591,6 +645,9 @@ export async function refreshVins(
       type: "rescrape",
     });
   }
+
+  // As in refresh(): the job ends only when every source has really stopped.
+  await waitForSources(sourceRuns, log, options.drainWarnMs);
 
   return { updated, outcomes, disabledVins };
 }

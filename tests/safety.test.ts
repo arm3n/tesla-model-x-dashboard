@@ -85,7 +85,8 @@ describe("refresh never hides cars", () => {
     const before = getDb().prepare("SELECT * FROM listings ORDER BY vin").all();
     const stubs: ScraperDef[] = [
       { name: "Stub Error", key: "tesla", timeout: 5000, fn: async () => { throw new Error("blocked"); } },
-      { name: "Stub Timeout", key: "edmunds", timeout: 50, fn: () => new Promise<RawListing[]>(() => {}) },
+      // Ends at 200 ms, past its 50 ms ceiling: the log says timeout, and refresh() waits for it to stop
+      { name: "Stub Timeout", key: "edmunds", timeout: 50, fn: () => new Promise<RawListing[]>((r) => setTimeout(() => r([]), 200)) },
       { name: "Stub Empty", key: "carsCom", timeout: 5000, fn: async () => [] },
     ];
     const stats = await refresh(undefined, undefined, undefined, { scrapers: stubs });
