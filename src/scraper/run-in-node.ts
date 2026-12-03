@@ -23,6 +23,16 @@ export const PW_RESULTS_END = "__PW_RESULTS_END__";
 /** Runner exit code for ScraperIncompleteError (a cap or a page rule left cars unread). */
 export const PW_EXIT_INCOMPLETE = 6;
 
+/**
+ * The command that starts the runner: `node` runs the TypeScript file itself
+ * (type stripping, Node 22.18+), so nothing is downloaded. Not `npx`: Bun.spawn
+ * cannot start the `npx.cmd` shim in a server started outside a shell (ENOENT,
+ * reproduced 2026-12-03).
+ */
+export function nodeRunnerCmd(scraperName: string): string[] {
+  return ["node", RUNNER_SCRIPT, scraperName];
+}
+
 /** Injectable for tests: the command to run and the timeout. */
 export interface NodeRunnerOpts {
   cmd: string[];
@@ -30,7 +40,7 @@ export interface NodeRunnerOpts {
 }
 
 /**
- * Runs a scraper in a Node.js subprocess (via tsx).
+ * Runs a scraper in a Node.js subprocess (node runs the TypeScript runner natively).
  * This is necessary because Bun cannot launch Playwright browsers and Bun's
  * TLS fingerprint is blocked by some sites. Only called from Bun.
  *
@@ -49,7 +59,7 @@ export async function runScraperInNode(
   onProgress?: (msg: string) => void,
 ): Promise<RawListing[]> {
   const out = (text: string) => logLines(text, onProgress);
-  const o: NodeRunnerOpts = { cmd: ["npx", "tsx", RUNNER_SCRIPT, scraperName], timeoutMs: 55_000, ...opts };
+  const o: NodeRunnerOpts = { cmd: nodeRunnerCmd(scraperName), timeoutMs: 55_000, ...opts };
 
   for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
     const label = attempt > 0 ? `[${scraperName}] (retry ${attempt})` : `[${scraperName}]`;
@@ -63,7 +73,7 @@ export async function runScraperInNode(
       env: { ...process.env },
     });
 
-    // Kill the whole tree (tsx -> node -> browser) before the refresh-level timeout
+    // Kill the whole tree (node -> browser) before the refresh-level timeout
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;

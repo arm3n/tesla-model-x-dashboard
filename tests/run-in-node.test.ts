@@ -1,12 +1,12 @@
 // Phase 4e Bun-to-Node runner tests. Each fake runner is a real subprocess
 // (a temp .js file run by bun) speaking the pw-scraper-runner protocol.
-import { describe, test, expect, beforeEach, afterAll } from "bun:test";
+import { describe, test, expect, beforeEach, afterAll, spyOn } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from "fs";
 import { tmpdir } from "os";
-import { join } from "path";
+import { join, resolve } from "path";
 import { getDb, closeDb, getScraperLogs } from "../src/db.ts";
 import { refresh, type ScraperDef, type ScraperStatus } from "../scripts/refresh.ts";
-import { runScraperInNode, type NodeRunnerOpts } from "../src/scraper/run-in-node.ts";
+import { runScraperInNode, nodeRunnerCmd, type NodeRunnerOpts } from "../src/scraper/run-in-node.ts";
 import { ScraperIncompleteError, ScraperTimeoutError } from "../src/scraper/types.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "tmxd-runinnode-"));
@@ -66,6 +66,32 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const opts2: Partial<NodeRunnerOpts> = { cmd: [process.execPath, file], timeoutMs: opts.hang ? 2000 : 30_000 };
   return { opts: opts2, runs };
 }
+
+describe("the command that starts the runner", () => {
+  const RUNNER = resolve(import.meta.dir, "..", "scripts", "pw-scraper-runner.ts");
+
+  test("the default command is node with the runner script (not npx or tsx); nothing is started", async () => {
+    const seen: string[][] = [];
+    const spy = spyOn(Bun, "spawn").mockImplementation(((cmd: string[]) => {
+      seen.push([...cmd]);
+      throw new Error("spawn blocked in this test");
+    }) as any);
+    try {
+      await runScraperInNode("truecar").then(() => null, (e) => e);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(seen.length).toBeGreaterThan(0);
+    expect(seen[0]).toEqual(["node", RUNNER, "truecar"]);
+    expect(nodeRunnerCmd("truecar")).toEqual(["node", RUNNER, "truecar"]);
+  });
+
+  test("node runs the TypeScript runner itself: an unknown name fails inside the runner", async () => {
+    const err = await runScraperInNode("no-such-scraper", undefined, { cmd: nodeRunnerCmd("no-such-scraper"), timeoutMs: 30_000 })
+      .then(() => null, (e) => e);
+    expect(String(err)).toContain("Unknown scraper: no-such-scraper");
+  });
+});
 
 describe("runScraperInNode", () => {
   test("pages are forwarded as they arrive and returned once (final block not doubled)", async () => {

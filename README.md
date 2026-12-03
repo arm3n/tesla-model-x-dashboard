@@ -101,7 +101,7 @@ Zero frontend build step. Single HTML file with inline CSS/JS served by Bun.
 ### Prerequisites
 
 - [Bun](https://bun.sh) v1.3+
-- [Node.js](https://nodejs.org) 20.18.1+: TrueCar runs in a Node.js subprocess (`npx tsx`) because TrueCar blocks Bun's TLS fingerprint; `npx` downloads `tsx` on first use
+- [Node.js](https://nodejs.org) 22.18+ as `node` on the PATH: TrueCar runs in a Node.js subprocess because TrueCar blocks Bun's TLS fingerprint; `node` runs the TypeScript runner directly, so nothing is downloaded
 - [Python](https://python.org) 3.10+ as `python` on the PATH, with the `nodriver` package, and Google Chrome installed (for Tesla, Edmunds, Cars.com and Autotrader; nodriver opens a visible Chrome window)
 - `curl` on the PATH (used by enrichment)
 - API keys for the API sources you want to use (see Configure)

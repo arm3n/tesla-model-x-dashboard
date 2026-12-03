@@ -1,8 +1,8 @@
 /**
- * This script is executed by Node.js (via tsx) to run scrapers that cannot
+ * This script is executed by Node.js (which runs TypeScript natively) to run scrapers that cannot
  * run under Bun (Playwright browsers, TLS fingerprinting).
  *
- * Usage: npx tsx scripts/pw-scraper-runner.ts <scraper-name>
+ * Usage: node scripts/pw-scraper-runner.ts <scraper-name>
  * Output (stdout), read by src/scraper/run-in-node.ts:
  *   - one `__PW_PAGE__<json>__PW_PAGE_END__` line per page, as soon as the
  *     scraper streams it (scrapers that take onPartialResults);
@@ -17,7 +17,7 @@ import { ScraperIncompleteError } from "../src/scraper/types.ts";
 const scraperName = process.argv[2];
 
 if (!scraperName) {
-  console.error("Usage: npx tsx scripts/pw-scraper-runner.ts <scraper-name>");
+  console.error("Usage: node scripts/pw-scraper-runner.ts <scraper-name>");
   process.exit(1);
 }
 
