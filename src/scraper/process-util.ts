@@ -28,6 +28,19 @@ const realSys: KillSys = {
 const POLL_MS = 100;
 
 /**
+ * After a scraper process has exited, for any reason (success, crash or
+ * timeout): on Linux and macOS, if anything is left in its process group (an
+ * orphaned Chrome, say), kill it with killProcessTree and wait until the group
+ * is gone. A source has not stopped while its group still has members.
+ * Resolves at once on Windows or when the group is already empty. Never rejects.
+ */
+export async function endProcessGroup(pid: number, sys: KillSys = realSys): Promise<void> {
+  if (sys.platform === "win32") return;
+  try { sys.kill(-pid, 0); } catch { return; }
+  await killProcessTree(pid, KILL_GRACE_MS, sys);
+}
+
+/**
  * Kill a process and its entire process tree (children, grandchildren).
  * On Windows, uses `taskkill /F /T /PID` which kills the tree.
  * On Unix, sends SIGTERM to the process group (the child was spawned with

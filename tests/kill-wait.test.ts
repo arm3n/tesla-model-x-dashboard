@@ -2,7 +2,7 @@
 // Fake system calls, so this runs on every platform (the Linux test with real
 // processes is tests/process-tree.test.ts).
 import { describe, test, expect } from "bun:test";
-import { killProcessTree, KILL_CONFIRM_MS, type KillSys } from "../src/scraper/process-util.ts";
+import { killProcessTree, endProcessGroup, KILL_CONFIRM_MS, type KillSys } from "../src/scraper/process-util.ts";
 
 /** A fake group: `members` alive; SIGTERM ends `termable` of them; SIGKILL ends the rest after `killDelayMs`. */
 function fakeGroup(opts: { members: number; termable: number; killDelayMs?: number; neverDies?: boolean }) {
@@ -48,5 +48,26 @@ describe("killProcessTree waits for the group", () => {
     await expect(killProcessTree(500, 1_000, g.sys)).resolves.toBeUndefined();
     expect(g.now()).toBeGreaterThanOrEqual(1_000 + KILL_CONFIRM_MS);
     expect(g.now()).toBeLessThan(1_000 + KILL_CONFIRM_MS + 500);
+  });
+});
+
+describe("endProcessGroup after a process has exited", () => {
+  test("an empty group: no signal at all", async () => {
+    const g = fakeGroup({ members: 0, termable: 0 });
+    await endProcessGroup(500, g.sys);
+    expect(g.signals).toEqual([]);
+  });
+
+  test("an orphan left in the group (a crash): killed, and waited for", async () => {
+    const g = fakeGroup({ members: 1, termable: 0, killDelayMs: 200 });
+    await endProcessGroup(500, g.sys);
+    expect(g.signals).toEqual(["-500:SIGTERM", "500:SIGTERM", "-500:SIGKILL"]);
+    expect(g.alive()).toBe(0);
+  });
+
+  test("Windows: nothing to do", async () => {
+    const g = fakeGroup({ members: 1, termable: 0 });
+    await endProcessGroup(500, { ...g.sys, platform: "win32" });
+    expect(g.signals).toEqual([]);
   });
 });

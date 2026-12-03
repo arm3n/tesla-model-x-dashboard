@@ -91,7 +91,7 @@ describe.skipIf(isWin)("killProcessTree on Linux", () => {
       "( trap '' TERM; exec sleep 600 ) </dev/null >/dev/null 2>&1 &",
       "p=$!",
       "sleep 0.1",
-      "echo \"resistant $p\" >&2",
+      "echo \"resistant $p\"", // stdout: the runner forwards stdout lines to onProgress
       "wait",
     ].join("\n");
     const scraper: ScraperDef = {
@@ -125,4 +125,48 @@ describe.skipIf(isWin)("killProcessTree on Linux", () => {
       try { rmSync(TMP, { recursive: true, force: true }); } catch {}
     }
   }, 30_000);
+
+  test("a crash (no timeout) that leaves an orphan with its own output: the job stays taken until the orphan is gone", async () => {
+    const TMP = mkdtempSync(join(tmpdir(), "tmxd-ptree-"));
+    closeDb();
+    process.env.DASHBOARD_DB = join(TMP, "p.db");
+    getDb();
+    const orphans: number[] = [];
+    // The runner exits 1 at once and leaves a SIGTERM-resistant orphan that holds none of its pipes
+    const script = [
+      "( trap '' TERM; exec sleep 600 ) </dev/null >/dev/null 2>&1 &",
+      "echo \"orphan $!\"",
+      "sleep 0.1",
+      "exit 1",
+    ].join("\n");
+    const scraper: ScraperDef = {
+      name: "Crash", key: "truecar", timeout: 30_000,
+      fn: (onP, onPart) => runScraperInNode("Crash", onPart, { cmd: ["sh", "-c", script], timeoutMs: 25_000 }, (m) => {
+        for (const mm of m.matchAll(/orphan (\d+)/g)) orphans.push(Number(mm[1]));
+        onP?.(m);
+      }),
+    };
+    const notCalled = async (): Promise<never> => { throw new Error("runner should not be called"); };
+    const h = createFetchHandler({
+      refresh: ((onP: any, src: any, onS: any) => refresh(onP, src, onS, { scrapers: [scraper] })) as any,
+      refreshVins: notCalled as any, runEnrichment: notCalled as any, runEnrichmentForVins: notCalled as any,
+    });
+    const progress = async () => (await (await h(new Request("http://localhost/api/refresh/progress"))).json()) as any;
+    try {
+      expect((await h(new Request("http://localhost/api/refresh", { method: "POST" }))).status).toBe(200);
+      await Bun.sleep(1_000); // the runner has exited; its orphan resists SIGTERM
+      expect(orphans.length).toBeGreaterThan(0);
+      expect(state(orphans[0]!)).toBe("alive");
+      expect((await progress()).inProgress).toBe(true);
+      expect((await h(new Request("http://localhost/api/refresh", { method: "POST" }))).status).toBe(409);
+      const t0 = Date.now();
+      while ((await progress()).inProgress && Date.now() - t0 < 30_000) await Bun.sleep(100);
+      expect((await progress()).inProgress).toBe(false);
+      for (const p of orphans) expect(state(p)).not.toBe("alive");
+    } finally {
+      for (const p of orphans) { try { process.kill(p, "SIGKILL"); } catch {} }
+      closeDb();
+      try { rmSync(TMP, { recursive: true, force: true }); } catch {}
+    }
+  }, 45_000);
 });
