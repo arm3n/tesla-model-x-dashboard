@@ -1,8 +1,15 @@
 // Linux/macOS process-tree kill: a disposable sh tree started with the scrapers'
 // spawn options. One child ignores SIGTERM, so only the SIGKILL escalation ends it.
 // No car site is involved. Skipped on Windows (taskkill /T is unchanged there).
-import { describe, test, expect } from "bun:test";
+import { describe, test, expect, afterAll } from "bun:test";
+import { mkdtempSync, rmSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
 import { killProcessTree, SPAWN_GROUP } from "../src/scraper/process-util.ts";
+import { runScraperInNode } from "../src/scraper/run-in-node.ts";
+import { refresh, type ScraperDef } from "../scripts/refresh.ts";
+import { createFetchHandler } from "../src/server.ts";
+import { getDb, closeDb } from "../src/db.ts";
 
 const isWin = process.platform === "win32";
 
@@ -69,6 +76,53 @@ describe.skipIf(isWin)("killProcessTree on Linux", () => {
       // Never leave the disposable tree behind, even when an assertion failed
       try { process.kill(-proc.pid, "SIGKILL"); } catch {}
       try { await reader.cancel(); } catch {}
+    }
+  }, 30_000);
+
+  test("through a real wrapper and the server: the job stays taken (409) until a resistant child with its own output is gone", async () => {
+    const TMP = mkdtempSync(join(tmpdir(), "tmxd-ptree-"));
+    closeDb();
+    process.env.DASHBOARD_DB = join(TMP, "p.db");
+    getDb();
+    let resistant = 0;
+    // The resistant child does not hold the wrapper's pipes, so the pipes close as soon as sh exits
+    const script = [
+      "trap 'exit 0' TERM",
+      "( trap '' TERM; exec sleep 600 ) </dev/null >/dev/null 2>&1 &",
+      "p=$!",
+      "sleep 0.1",
+      "echo \"resistant $p\" >&2",
+      "wait",
+    ].join("\n");
+    const scraper: ScraperDef = {
+      name: "Tree", key: "truecar", timeout: 400,
+      fn: (onP, onPart) => runScraperInNode("Tree", onPart, { cmd: ["sh", "-c", script], timeoutMs: 300 }, (m) => {
+        const mm = m.match(/resistant (\d+)/);
+        if (mm) resistant = Number(mm[1]);
+        onP?.(m);
+      }),
+    };
+    const notCalled = async (): Promise<never> => { throw new Error("runner should not be called"); };
+    const h = createFetchHandler({
+      refresh: ((onP: any, src: any, onS: any) => refresh(onP, src, onS, { scrapers: [scraper] })) as any,
+      refreshVins: notCalled as any, runEnrichment: notCalled as any, runEnrichmentForVins: notCalled as any,
+    });
+    const progress = async () => (await (await h(new Request("http://localhost/api/refresh/progress"))).json()) as any;
+    try {
+      expect((await h(new Request("http://localhost/api/refresh", { method: "POST" }))).status).toBe(200);
+      await Bun.sleep(1_500); // past both the runner's 300 ms and the refresh's 400 ms limits
+      expect(resistant).toBeGreaterThan(0);
+      expect(state(resistant)).toBe("alive");
+      expect((await progress()).inProgress).toBe(true);
+      expect((await h(new Request("http://localhost/api/refresh", { method: "POST" }))).status).toBe(409);
+      const t0 = Date.now();
+      while ((await progress()).inProgress && Date.now() - t0 < 15_000) await Bun.sleep(100);
+      expect((await progress()).inProgress).toBe(false);
+      expect(state(resistant)).not.toBe("alive"); // the job was freed only after the child was gone
+    } finally {
+      if (resistant) { try { process.kill(resistant, "SIGKILL"); } catch {} }
+      closeDb();
+      try { rmSync(TMP, { recursive: true, force: true }); } catch {}
     }
   }, 30_000);
 });
