@@ -37,6 +37,8 @@ export function nodeRunnerCmd(scraperName: string): string[] {
 export interface NodeRunnerOpts {
   cmd: string[];
   timeoutMs: number;
+  /** Retries after an error exit with no pages (default MAX_RETRIES). TrueCar passes 0. */
+  retries?: number;
 }
 
 /**
@@ -61,7 +63,8 @@ export async function runScraperInNode(
   const out = (text: string) => logLines(text, onProgress);
   const o: NodeRunnerOpts = { cmd: nodeRunnerCmd(scraperName), timeoutMs: 55_000, ...opts };
 
-  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+  const maxRetries = o.retries ?? MAX_RETRIES;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
     const label = attempt > 0 ? `[${scraperName}] (retry ${attempt})` : `[${scraperName}]`;
     console.log(`${label} Delegating to Node.js subprocess...`);
 
@@ -168,7 +171,7 @@ export async function runScraperInNode(
       if (exitCode === PW_EXIT_INCOMPLETE) {
         throw new ScraperIncompleteError(`Incomplete after ${streamed.length} listings: ${errTail}`);
       }
-      if (attempt < MAX_RETRIES && streamed.length === 0) {
+      if (attempt < maxRetries && streamed.length === 0) {
         console.log(`${label} Subprocess exited with code ${exitCode}, retrying...`);
         continue;
       }
@@ -179,7 +182,7 @@ export async function runScraperInNode(
     if (streamed.length > 0) return streamed;
 
     if (finalJson === null) {
-      if (attempt < MAX_RETRIES) {
+      if (attempt < maxRetries) {
         console.log(`${label} No result markers in output, retrying...`);
         continue;
       }
@@ -190,7 +193,7 @@ export async function runScraperInNode(
     try {
       results = JSON.parse(finalJson) as RawListing[];
     } catch (err) {
-      if (attempt < MAX_RETRIES) {
+      if (attempt < maxRetries) {
         console.log(`${label} Failed to parse JSON, retrying...`);
         continue;
       }
@@ -199,7 +202,7 @@ export async function runScraperInNode(
 
     // 0 results in under 2s is suspicious — likely a silent failure
     if (results.length === 0 && durationMs < SUSPECT_DURATION_MS) {
-      if (attempt < MAX_RETRIES) {
+      if (attempt < maxRetries) {
         console.log(`${label} 0 results in ${durationMs}ms (suspicious), retrying...`);
         continue;
       }

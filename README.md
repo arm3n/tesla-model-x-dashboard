@@ -17,7 +17,7 @@ Pulls listings from **9 sources** and deduplicates them by VIN. Every source sea
 | MarketCheck | REST API (`MARKETCHECK_API_KEY`) | Price, mileage, colors, dealer |
 | Auto.dev | REST API (`AUTO_DEV_API_KEY`) | Price, mileage, colors, dealer |
 | Autotrader | nodriver (undetected Chrome) | Search-page data (the page's own Next.js state), with title and accident flags from the vehicle-history summary |
-| TrueCar | fetch + Cheerio, run in a Node.js subprocess | Next.js page state (JSON-LD and cards as fallback), with title and accident history |
+| TrueCar | fetch + Cheerio, run in a Node.js subprocess; nationwide (5,000-mile radius), up to 9 pages, no retry | Next.js page state (JSON-LD and cards as fallback), with title and accident history |
 | Edmunds | nodriver (undetected Chrome) | Page state (`__PRELOADED_STATE__` or `window.EDM.preloadedState`), with title and accident history; also re-checks single listings |
 | eBay Motors | eBay Browse API (`EBAY_CLIENT_ID`, `EBAY_CLIENT_SECRET`) | Auction and fixed-price listings |
 | Cars.com | nodriver (undetected Chrome) | Search cards (VIN from the card's data), with detail pages only for cards without a VIN |

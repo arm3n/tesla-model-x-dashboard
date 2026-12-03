@@ -18,6 +18,47 @@ const FETCH_HEADERS = {
 
 const FETCH_TIMEOUT_MS = 20_000;
 
+/**
+ * Nationwide search: TrueCar has no "nationwide" setting, so the search uses a
+ * 5,000-mile radius. The URL names no postal code; TrueCar picks one from where
+ * the request comes from (92037 from the owner's PC; the server's area when
+ * hosted). From anywhere in the US, 5,000 miles reaches every state. The
+ * 2026-12-03 probe from the PC showed page 1's own search arguments read
+ * `withinRadius: {distance: 5000, postalCode: "92037"}` with 189 cars (75 miles: 27).
+ */
+export const SEARCH_RADIUS_MILES = 5000;
+/** Cars per page (the page's own search asks for `first: 30`). */
+export const TRUECAR_PER_PAGE = 30;
+/** Total cars the probe measured at 5,000 miles. */
+export const TRUECAR_MEASURED_TOTAL = 189;
+/** Worst case per page: one fetch at its timeout plus the longest pause. */
+const PAGE_WORST_MS = FETCH_TIMEOUT_MS + 3_500;
+const RUNNER_TIMEOUT_CAP_MS = 300_000;
+
+/**
+ * Page cap and runner timeout from a measured total: pages = ceil(total /
+ * perPage) + 2, at most 50, and cut so that pages x (20 s fetch + 3.5 s pause)
+ * fits in 300 s. A run that stops at the cap is reported incomplete.
+ */
+export function truecarLimits(total: number, perPage: number): { maxPages: number; runnerTimeoutMs: number } {
+  const wanted = Math.min(Math.ceil(total / perPage) + 2, 50);
+  const maxPages = Math.max(1, Math.min(wanted, Math.floor(RUNNER_TIMEOUT_CAP_MS / PAGE_WORST_MS)));
+  return { maxPages, runnerTimeoutMs: Math.min(maxPages * PAGE_WORST_MS, RUNNER_TIMEOUT_CAP_MS) };
+}
+const LIMITS = truecarLimits(TRUECAR_MEASURED_TOTAL, TRUECAR_PER_PAGE);
+export const TRUECAR_MAX_PAGES = LIMITS.maxPages;
+export const TRUECAR_RUNNER_TIMEOUT_MS = LIMITS.runnerTimeoutMs;
+/** The Node runner for TrueCar: no retry, so one run makes at most TRUECAR_MAX_PAGES requests. */
+export const TRUECAR_RUNNER_OPTS = { retries: 0, timeoutMs: TRUECAR_RUNNER_TIMEOUT_MS };
+
+/** Page n's URL: the radius setting on every page, `page` only after page 1. */
+export function truecarPageUrl(page: number): string {
+  const u = new URL(BASE_URL);
+  u.searchParams.set("searchRadius", String(SEARCH_RADIUS_MILES));
+  if (page > 1) u.searchParams.set("page", String(page));
+  return u.toString();
+}
+
 /** Injectable for tests: no test ever reaches the real site. */
 export interface TrueCarDeps {
   fetch: (url: string, init?: RequestInit) => Promise<Response>;
@@ -338,7 +379,7 @@ export async function scrapeTrueCar(
   const d = { ...realDeps(), ...deps };
   // Bun's TLS fingerprint gets blocked by TrueCar — delegate to Node.js
   if (typeof globalThis.Bun !== "undefined" && !d.inProcess) {
-    return runScraperInNode("truecar", onPartialResults, {}, onProgress);
+    return runScraperInNode("truecar", onPartialResults, TRUECAR_RUNNER_OPTS, onProgress);
   }
   const log = (msg: string) => {
     console.log(msg);
@@ -347,7 +388,7 @@ export async function scrapeTrueCar(
 
   const results: RawListing[] = [];
   const seenVins = new Set<string>();
-  const maxPages = 20;
+  const maxPages = TRUECAR_MAX_PAGES;
   // Did the previous page's Apollo data say more pages were left? (null: no Apollo data)
   let prevSaidMore: boolean | null = null;
   let lastTotal: number | null = null;
@@ -357,7 +398,7 @@ export async function scrapeTrueCar(
     );
 
   for (let pg = 1; pg <= maxPages; pg++) {
-    const url = pg === 1 ? BASE_URL : `${BASE_URL}?page=${pg}`;
+    const url = truecarPageUrl(pg);
 
     let res: Response;
     try {
