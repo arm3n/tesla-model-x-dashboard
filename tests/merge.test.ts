@@ -2,7 +2,7 @@
 import { describe, test, expect } from "bun:test";
 import { normalize, filterListings } from "../src/normalize.ts";
 import { computeCompleteness } from "../src/completeness.ts";
-import { isBlackInterior, isBadTitle, parsePrice, parseMileage } from "../src/rules.ts";
+import { isBadTitle, parsePrice, parseMileage } from "../src/rules.ts";
 import type { RawListing } from "../src/scraper/types.ts";
 
 const VIN = "7SAXCBE60RF000001"; // Plaid (position 8 = 6), 6-seat, 2024 (HW4 confirmed)
@@ -40,46 +40,6 @@ describe("placeholders", () => {
     expect(computeCompleteness(raw({ interiorColor: "Unspecified" }), true)).toBe(computeCompleteness(raw({ interiorColor: "" }), true));
     expect(computeCompleteness(raw({ interiorColor: "Black" }), true)).toBe(computeCompleteness(raw({ interiorColor: "" }), true) + 1);
   });
-});
-
-describe("interior rule", () => {
-  // Every distinct interiorColor in a copy of the live DB (2026-11-29), plus extra cases.
-  const table: [string, boolean][] = [
-    ["All Black leatherette", true],
-    ["Black and White leatherette", false],
-    ["Black", true],
-    ["", false],
-    ["Cream leatherette", false],
-    ["White", false],
-    ["White/Black", false],
-    ["Unspecified", false],
-    ["Cream", false],
-    ["BLACK", true],
-    ["Beige", false],
-    ["CREAM", false],
-    ["WHITE", false],
-    ["Taupe", false],
-    ["Black Leatherette", true],
-    ["vehicleQuickView", false],
-    ["White Leatherette", false],
-    ["Tan Leatherette", false],
-    ["Tan", false],
-    ["Off-White", false],
-    ["Model X", false],
-    ["Gray", false],
-    ["Black w/ Carbon Fiber", true],
-    ["Black (Charcoal)", true],
-    ["?", false],
-    // extra
-    ["Ebony", true], ["Charcoal", true], ["Onyx", true], ["Blk/Black", true], ["Black/Gray", true],
-    ["Black & Ivory", false], ["Ebony/Beige", false], ["Blackberry", false],
-  ];
-  for (const [color, expected] of table) {
-    test(`${JSON.stringify(color)} → ${expected ? "black" : "not black"}`, () => {
-      expect(isBlackInterior(color)).toBe(expected);
-    });
-  }
-  test("null is not black", () => expect(isBlackInterior(null)).toBe(false));
 });
 
 describe("title strings", () => {

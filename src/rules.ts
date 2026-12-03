@@ -20,20 +20,6 @@ export function isBadTitle(status: string | null | undefined): boolean {
   return SALVAGE_PATTERNS.test(status) || /\bbranded\b/i.test(status);
 }
 
-const BLACK_WORDS = /\b(black|ebony|charcoal|onyx|blk)\b/i;
-const LIGHT_WORDS = /\b(white|cream|tan|beige|ivory)\b/i;
-
-/**
- * True for a black-family interior with no light color in it: "Black",
- * "All Black leatherette", "Black (Charcoal)", "Blk/Black". Two-tones with a
- * light color ("Black and White", "White/Black") are false. Gray is not light.
- */
-export function isBlackInterior(color: string | null | undefined): boolean {
-  if (isEmptyValue(color)) return false;
-  const c = String(color);
-  return BLACK_WORDS.test(c) && !LIGHT_WORDS.test(c);
-}
-
 /** Price from a number or text: drop "$" and commas, parseFloat, round. Under 1000 (or unparseable) is 0. */
 export function parsePrice(v: unknown): number {
   const n = toNumber(v);

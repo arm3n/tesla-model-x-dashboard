@@ -950,37 +950,3 @@ export function applyListingOverrides(): void {
     }
   })();
 }
-
-// --- Purge non-Plaid listings ---
-
-/**
- * Delete non-Plaid Model X listings, judged by VIN only.
- * VIN position 8 (1-indexed): '6' = Plaid, '5' = Long Range.
- * Only scraped data is deleted; favorites, exclusions and overrides are kept.
- */
-export function purgeNonPlaid(): number {
-  const db = getDb();
-
-  const condition = `length(vin) = 17 AND substr(vin, 4, 1) = 'X' AND substr(vin, 8, 1) != '6'`;
-
-  const nonPlaid = db.prepare(`SELECT vin FROM listings WHERE ${condition}`).all() as { vin: string }[];
-  if (nonPlaid.length === 0) return 0;
-
-  const vins = nonPlaid.map(r => r.vin);
-  // price_history first: it has a foreign key to listings
-  const tables = ["price_history", "enrichment_cache", "listings"];
-
-  // Bulk DELETE using IN clause, chunked to stay under SQLite's 999 variable limit
-  const purge = db.transaction(() => {
-    for (let i = 0; i < vins.length; i += 500) {
-      const chunk = vins.slice(i, i + 500);
-      const placeholders = chunk.map(() => '?').join(',');
-      for (const table of tables) {
-        db.prepare(`DELETE FROM ${table} WHERE vin IN (${placeholders})`).run(...chunk);
-      }
-    }
-  });
-  purge();
-
-  return nonPlaid.length;
-}

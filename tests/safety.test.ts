@@ -4,9 +4,9 @@ import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join, resolve } from "path";
 import {
-  getDb, closeDb, upsertListings, getFilteredListings, getAllListings, purgeNonPlaid,
-  setUrlOverride, updateListingFields, applyListingOverrides, saveEnrichment, excludeVin,
-  favoriteVin, setHw4Override, getScraperLogs, SEEN_WINDOW_DAYS,
+  getDb, closeDb, upsertListings, getFilteredListings, getAllListings,
+  setUrlOverride, updateListingFields, applyListingOverrides, setHw4Override, getScraperLogs,
+  SEEN_WINDOW_DAYS,
 } from "../src/db.ts";
 import { refresh, refreshVins, type ScraperDef } from "../scripts/refresh.ts";
 import { createFetchHandler, type FetchHandlerDeps, type EnrichOutcome } from "../src/server.ts";
@@ -31,7 +31,6 @@ afterAll(() => {
 
 const PLAID = "7SAXCBE60PF000001"; // position 4 = X, position 8 = 6
 const PLAID2 = "7SAXCBE61PF000002";
-const LONG_RANGE = "7SAXCBE50PF000003"; // position 8 = 5
 const NOW_ISO = new Date().toISOString();
 
 function listing(over: Partial<Listing> = {}): Listing {
@@ -271,30 +270,6 @@ describe("price history", () => {
     upsertListings([listing({ price: 75000 })]);
     upsertListings([listing({ price: 75000 })]);
     expect(historyCount()).toBe(1);
-  });
-});
-
-describe("purge", () => {
-  test("a Long Range VIN loses its scraped data but keeps all user data; 'Plaid AWD' is untouched", () => {
-    upsertListings([listing({ vin: LONG_RANGE }), listing({ vin: PLAID2, trim: "Plaid AWD" })]);
-    upsertListings([listing({ vin: LONG_RANGE, price: 79000 })]); // price_history row
-    saveEnrichment(LONG_RANGE, { price: 79000 });
-    excludeVin(LONG_RANGE, "test");
-    favoriteVin(LONG_RANGE);
-    setHw4Override(LONG_RANGE, "likely");
-    setUrlOverride(LONG_RANGE, "https://dealer.example/lr");
-    updateListingFields(LONG_RANGE, { mileage: 5000 });
-    favoriteVin(PLAID2);
-    for (const t of ["listings", "price_history", "enrichment_cache", "excluded_vins", "favorites", "hw4_overrides", "url_overrides", "listing_overrides"]) {
-      expect(count(t, LONG_RANGE)).toBe(1);
-    }
-
-    expect(purgeNonPlaid()).toBe(1);
-
-    for (const t of ["listings", "price_history", "enrichment_cache"]) expect(count(t, LONG_RANGE)).toBe(0);
-    for (const t of ["excluded_vins", "favorites", "hw4_overrides", "url_overrides", "listing_overrides"]) expect(count(t, LONG_RANGE)).toBe(1);
-    expect(row(PLAID2).trim).toBe("Plaid AWD");
-    expect(count("favorites", PLAID2)).toBe(1);
   });
 });
 

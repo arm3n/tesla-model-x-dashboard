@@ -1,5 +1,5 @@
 import { resolve, sep } from "path";
-import { getFilteredListings, getAllListings, excludeVin, unexcludeVin, getExcludedVins, setHw4Override, setUrlOverride, removeUrlOverride, getUrlOverrides, favoriteVin, unfavoriteVin, getFavorites, getScraperLogs, insertScraperLog, updateListingFields, removeListingOverrides, getListingOverrides, purgeNonPlaid, getLatestRefreshLogBySource, getStaleCount } from "./db.ts";
+import { getFilteredListings, getAllListings, excludeVin, unexcludeVin, getExcludedVins, setHw4Override, setUrlOverride, removeUrlOverride, getUrlOverrides, favoriteVin, unfavoriteVin, getFavorites, getScraperLogs, insertScraperLog, updateListingFields, removeListingOverrides, getListingOverrides, getLatestRefreshLogBySource, getStaleCount } from "./db.ts";
 import { refresh, refreshVins, SCRAPERS, SOURCE_NAME_MAP, disabledReason } from "../scripts/refresh.ts";
 import type { ScraperStatus, ScraperDef, RecheckOutcome } from "../scripts/refresh.ts";
 import { runEnrichment, runEnrichmentForVins } from "./scraper/enrich.ts";
@@ -567,10 +567,6 @@ export function createFetchHandler(deps: FetchHandlerDeps): (req: Request) => Pr
 }
 
 if (import.meta.main) {
-  // Purge non-Plaid listings on startup (VIN rule only; user tables are kept)
-  const purged = purgeNonPlaid();
-  if (purged > 0) console.log(`[startup] Purged ${purged} non-Plaid listings from DB`);
-
   const PORT = parseInt(process.env.PORT || "3000", 10);
   const HOST = process.env.HOST || "127.0.0.1"; // local only unless HOST says otherwise
   Bun.serve({
