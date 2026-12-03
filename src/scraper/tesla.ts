@@ -2,7 +2,7 @@ import { ScraperTimeoutError, type RawListing } from "./types.ts";
 import { decodeOptionCodes } from "../vin/option-codes.ts";
 import { resolve, dirname } from "path";
 import { fileURLToPath } from "url";
-import { killProcessTree, SPAWN_GROUP } from "./process-util.ts";
+import { killProcessTree, endProcessGroup, SPAWN_GROUP } from "./process-util.ts";
 import { MODEL_YEAR_RANGE } from "./model-years.ts";
 
 const __dir =
@@ -218,6 +218,9 @@ export async function scrapeTesla(
   await Promise.all([stderrDone, stdoutDone]);
   const exitCode = await proc.exited;
   clearTimeout(timer);
+  // Whatever the exit, the source has not stopped until its whole process group is gone
+  await cleanup;
+  await endProcessGroup(proc.pid);
 
   if (timedOut) {
     // Report the timeout only after every child (Chrome included) has stopped

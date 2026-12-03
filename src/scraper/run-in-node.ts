@@ -1,7 +1,7 @@
 import { resolve, dirname } from "path";
 import { fileURLToPath } from "url";
 import { ScraperIncompleteError, ScraperTimeoutError, type RawListing } from "./types.ts";
-import { killProcessTree, SPAWN_GROUP } from "./process-util.ts";
+import { killProcessTree, endProcessGroup, SPAWN_GROUP } from "./process-util.ts";
 
 // Compatible with both Bun (import.meta.dir) and Node.js (import.meta.url)
 const __dir =
@@ -148,6 +148,9 @@ export async function runScraperInNode(
     const [, stderr] = await Promise.all([stdoutDone, stderrDone]);
     const exitCode = await proc.exited;
     clearTimeout(timer);
+    // Whatever the exit, the source has not stopped until its whole process group is gone
+    await cleanup;
+    await endProcessGroup(proc.pid);
     const durationMs = Date.now() - startMs;
 
     logLines(stderr);
