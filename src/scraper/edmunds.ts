@@ -84,6 +84,14 @@ function parseItem(item: any): RawListing | null {
  * Extracts rich data from the page state (__PRELOADED_STATE__, now
  * window.EDM.preloadedState) across paginated results.
  */
+/**
+ * Edmunds' internal timeout. The fetcher reads every page the site reports
+ * (no page cap), so only this time bounds it. Measured 2026-12-03: 329 cars
+ * over 16 pages at about 17 s a page, about 20 + 15 x 17 = 275 s, plus room
+ * for block backoffs. About 24 pages fit at that pace (an estimate, not a cap).
+ */
+export const EDMUNDS_TIMEOUT_MS = 420_000;
+
 /** Injectable for tests: the command to run and the internal timeout. */
 export interface EdmundsDeps {
   cmd: string[];
@@ -102,7 +110,7 @@ export async function scrapeEdmunds(
   onPartialResults?: (batch: RawListing[]) => void,
   deps: Partial<EdmundsDeps> = {},
 ): Promise<RawListing[]> {
-  const d: EdmundsDeps = { cmd: ["python", FETCH_SCRIPT], timeoutMs: 175_000, ...deps };
+  const d: EdmundsDeps = { cmd: ["python", FETCH_SCRIPT], timeoutMs: EDMUNDS_TIMEOUT_MS, ...deps };
   const msg = "[Edmunds] Launching Python scraper (nodriver)...";
   console.log(msg);
   onProgress?.(msg);

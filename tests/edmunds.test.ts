@@ -1,12 +1,12 @@
 // Phase 4c Edmunds wrapper tests. A fake fetcher stands in for
 // edmunds-fetch.py: a temp .js file that prints per-page markers, then exits with a chosen code.
-import { describe, test, expect, beforeEach, beforeAll, afterAll } from "bun:test";
+import { describe, test, expect, beforeEach, beforeAll, afterAll, spyOn } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 import { getDb, closeDb, getScraperLogs } from "../src/db.ts";
-import { refresh, type ScraperDef } from "../scripts/refresh.ts";
-import { scrapeEdmunds, type EdmundsDeps } from "../src/scraper/edmunds.ts";
+import { refresh, SCRAPERS, type ScraperDef } from "../scripts/refresh.ts";
+import { scrapeEdmunds, EDMUNDS_TIMEOUT_MS, type EdmundsDeps } from "../src/scraper/edmunds.ts";
 import { ScraperTimeoutError } from "../src/scraper/types.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "tmxd-edmunds-"));
@@ -250,5 +250,29 @@ describe("edmunds-fetch.py snippets in real Chromium", () => {
   });
   test("CLICK_NEXT_JS returns 'found-no-href' for an enabled Next with neither href nor to", () => {
     expect(out.nextNoHref).toBe("found-no-href");
+  });
+});
+
+describe("Edmunds time limits", () => {
+  test("the fetcher may run 420 s and the refresh ceiling is 30 s above it", () => {
+    expect(EDMUNDS_TIMEOUT_MS).toBe(420_000);
+    const def = SCRAPERS.find((s) => s.key === "edmunds");
+    expect(def?.timeout).toBe(EDMUNDS_TIMEOUT_MS + 30_000);
+  });
+
+  test("scrapeEdmunds uses EDMUNDS_TIMEOUT_MS when no timeout is given", async () => {
+    const delays: number[] = [];
+    const real = globalThis.setTimeout;
+    const spy = spyOn(globalThis, "setTimeout").mockImplementation(((fn: any, ms?: number, ...rest: any[]) => {
+      delays.push(Number(ms));
+      return real(fn, ms, ...rest);
+    }) as any);
+    try {
+      // A child that exits at once; only the default timeout is under test.
+      await scrapeEdmunds(undefined, undefined, { cmd: [process.execPath, "-e", "0"] }).then(() => null, (e) => e);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(delays).toContain(EDMUNDS_TIMEOUT_MS);
   });
 });

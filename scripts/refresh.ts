@@ -5,7 +5,7 @@ import { scrapeTesla } from "../src/scraper/tesla.ts";
 import { scrapeTrueCar } from "../src/scraper/truecar.ts";
 import { scrapeAutotrader } from "../src/scraper/autotrader.ts";
 import { scrapeEbayMotors } from "../src/scraper/ebay-motors.ts";
-import { scrapeEdmunds, scrapeEdmundsVdp, type VdpResult } from "../src/scraper/edmunds.ts";
+import { scrapeEdmunds, scrapeEdmundsVdp, EDMUNDS_TIMEOUT_MS, type VdpResult } from "../src/scraper/edmunds.ts";
 import { scrapeAutoDev } from "../src/scraper/auto-dev.ts";
 import { normalize } from "../src/normalize.ts";
 import {
@@ -74,7 +74,8 @@ export const SCRAPERS: ScraperDef[] = [
   { name: "Auto.dev", key: "autoDev", fn: scrapeAutoDev, timeout: 180_000 },
   { name: "Autotrader", key: "autotrader", fn: scrapeAutotrader, timeout: 530_000 },
   { name: "TrueCar", key: "truecar", fn: scrapeTrueCar, timeout: 60_000 },
-  { name: "Edmunds", key: "edmunds", fn: scrapeEdmunds, timeout: 180_000 },
+  // 30 s above the fetcher's own timeout, for process tree cleanup (as Cars.com)
+  { name: "Edmunds", key: "edmunds", fn: scrapeEdmunds, timeout: EDMUNDS_TIMEOUT_MS + 30_000 },
   { name: "eBay Motors", key: "ebay", fn: scrapeEbayMotors, timeout: 30_000 },
   { name: "Cars.com", key: "carsCom", fn: scrapeCarsCom, timeout: 325_000 },
   {
