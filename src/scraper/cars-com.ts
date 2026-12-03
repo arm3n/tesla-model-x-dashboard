@@ -35,7 +35,7 @@ function parseItem(item: any): RawListing | null {
 }
 
 /**
- * Scrapes Cars.com used Tesla Model X Plaid inventory using a Python subprocess
+ * Scrapes Cars.com used Tesla Model X inventory (every trim) using a Python subprocess
  * (nodriver / undetected Chrome) to bypass Cars.com's bot detection.
  */
 /** Injectable for tests: the command to run and the internal timeout. */

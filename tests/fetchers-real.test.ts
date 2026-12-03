@@ -194,7 +194,10 @@ class ATTab:
                            "challenge_hits": hits, "scripts": scripts})
 
 class Browser:
-    async def get(self, url): return ATTab() if S["kind"] == "autotrader" else Page(url)
+    async def get(self, url):
+        if S["kind"] == "autotrader": return ATTab()
+        print("[harness] get " + url, file=sys.stderr)
+        return Page(url)
     def stop(self): print("[harness] stop", file=sys.stderr)
 
 REGISTERED = set()
@@ -296,9 +299,17 @@ describe("tesla-fetch.py", () => {
 });
 
 // ---------------------------------------------------------------------------
+const gets = (r: Run) => r.stderr.split(/\r?\n/).filter((l) => l.startsWith("[harness] get ")).map((l) => l.slice(14));
+
 describe("edmunds-fetch.py", () => {
   const p = (a: number, b: number) => ({ vins: range(a, b) });
   const MISSING = { missing: true };
+
+  test("the search asks for every Model X trim: no trim parameter, the other filters unchanged", async () => {
+    const r = await run("edmunds", { total: 2, pages: [p(0, 2)] });
+    expect(r.err).toBeNull();
+    expect(gets(r)[0]).toBe("https://www.edmunds.com/inventory/srp.html?inventorytype=used&make=tesla&model=tesla|model-x&radius=6000&sort=price%3Aasc&year=2023-2027&maxMileage=50000&maxPrice=85000");
+  });
 
   test("missing state on the middle page: error, other pages kept", async () => {
     const r = await run("edmunds", { total: 6, pages: [p(0, 2), MISSING, p(4, 6)] });
@@ -347,6 +358,12 @@ describe("edmunds-fetch.py", () => {
 
 // ---------------------------------------------------------------------------
 describe("cars-com-fetch.py", () => {
+  test("the search asks for every Model X trim: no trims[] parameter, the other filters unchanged", async () => {
+    const r = await run("cars", { search: [3] });
+    expect(r.err).toBeNull();
+    expect(gets(r)[0]).toBe("https://www.cars.com/shopping/results/?stock_type=used&makes[]=tesla&models[]=tesla-model_x&list_price_max=85000&mileage_max=50000&maximum_distance=all&page_size=100&year_min=2023&year_max=2027");
+  });
+
   test("non-consecutive blocked details: error naming the first block, good cars kept", async () => {
     const r = await run("cars", { search: [10], details: { "1": "blocked", "4": "blocked" } });
     expectError(r, 2, /FAILED: Detail 2\/10 blocked/);

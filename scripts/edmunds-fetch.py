@@ -262,7 +262,7 @@ async def _run(browser):
     base_url = (
         "https://www.edmunds.com/inventory/srp.html"
         "?inventorytype=used&make=tesla&model=tesla|model-x"
-        f"&trim=plaid&radius=6000&sort=price%3Aasc&year={YEAR_MIN}-{YEAR_MAX}"
+        f"&radius=6000&sort=price%3Aasc&year={YEAR_MIN}-{YEAR_MAX}"
         "&maxMileage=50000&maxPrice=85000"
     )
 

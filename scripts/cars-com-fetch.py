@@ -1,5 +1,5 @@
 """
-Fetches Cars.com used Tesla Model X Plaid inventory using nodriver (undetected Chrome).
+Fetches Cars.com used Tesla Model X inventory (every trim) using nodriver (undetected Chrome).
 Extracts listing data from search result pages and VINs from detail pages.
 nodriver bypasses Cars.com's bot detection that blocks plain fetch/curl.
 
@@ -50,7 +50,6 @@ def fail(code, reason):
 SEARCH_URL = (
     "https://www.cars.com/shopping/results/"
     "?stock_type=used&makes[]=tesla&models[]=tesla-model_x"
-    "&trims[]=tesla-model_x-plaid"
     "&list_price_max=85000&mileage_max=50000"
     "&maximum_distance=all&page_size=100"
     f"&year_min={YEAR_MIN}&year_max={YEAR_MAX}"
