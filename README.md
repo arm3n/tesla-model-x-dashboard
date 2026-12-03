@@ -16,14 +16,14 @@ Pulls listings from **9 sources** and deduplicates them by VIN. Every source sea
 | Tesla Inventory | nodriver (undetected Chrome) | Official Tesla used inventory, with title status and accident history |
 | MarketCheck | REST API (`MARKETCHECK_API_KEY`) | Price, mileage, colors, dealer |
 | Auto.dev | REST API (`AUTO_DEV_API_KEY`) | Price, mileage, colors, dealer |
-| Autotrader | JSON endpoint, Playwright page as fallback | Title and accident flags from the vehicle-history summary |
+| Autotrader | nodriver (undetected Chrome) | Search-page data (the page's own Next.js state), with title and accident flags from the vehicle-history summary |
 | TrueCar | fetch + Cheerio, run in a Node.js subprocess | Next.js page state (JSON-LD and cards as fallback), with title and accident history |
 | Edmunds | nodriver (undetected Chrome) | Page state (`__PRELOADED_STATE__` or `window.EDM.preloadedState`), with title and accident history; also re-checks single listings |
 | eBay Motors | eBay Browse API (`EBAY_CLIENT_ID`, `EBAY_CLIENT_SECRET`) | Auction and fixed-price listings |
 | Cars.com | nodriver (undetected Chrome) | Search cards (VIN from the card's data), with detail pages only for cards without a VIN |
 | CarGurus | **disabled**: blocked by a DataDome captcha (checked 2026-12-02) | None while disabled |
 
-Sites change and block scrapers. Each refresh logs every source's row count and status in the **Scraper Logs** panel. Some failures are only printed to the server console: Autotrader, for example, logs an HTTP error there and records the run as empty, so an empty run may be a block. A disabled source is skipped and logged as **disabled** with its reason.
+Sites change and block scrapers. Each refresh logs every source's row count and status in the **Scraper Logs** panel. A source that fails is logged as an error, a timeout or incomplete, with the reason shown in the panel; the server console has each scraper's full output. A disabled source is skipped and logged as **disabled** with its reason.
 
 ### VIN-Based Intelligence
 
@@ -89,8 +89,8 @@ With a Brave Search API key, the dashboard can search dealer sites for a listing
 
 - **[Bun](https://bun.sh)**: runtime, HTTP server, SQLite
 - **[AG Grid Community](https://www.ag-grid.com/)**: data grid (CDN, no build step)
-- **[nodriver](https://github.com/ultrafunkamsterdam/nodriver)**: undetected Chrome for Tesla, Edmunds and Cars.com
-- **[Playwright](https://playwright.dev/)**: headless browser for the Autotrader fallback
+- **[nodriver](https://github.com/ultrafunkamsterdam/nodriver)**: undetected Chrome for Tesla, Edmunds, Cars.com and Autotrader
+- **[Playwright](https://playwright.dev/)**: headless Chromium for the offline tests of the fetchers' page scripts (no source uses it)
 - **[Cheerio](https://cheerio.js.org/)**: HTML parsing for TrueCar
 - **[MarketCheck API](https://www.marketcheck.com/)**, **[Auto.dev API](https://auto.dev/)** and the **[eBay Browse API](https://developer.ebay.com/api-docs/buy/browse/overview.html)**: API sources (each needs its own key)
 - **[Brave Search API](https://brave.com/search/api/)**: optional enrichment
@@ -103,7 +103,7 @@ Zero frontend build step. Single HTML file with inline CSS/JS served by Bun.
 
 - [Bun](https://bun.sh) v1.3+
 - [Node.js](https://nodejs.org) 20.18.1+: TrueCar runs in a Node.js subprocess (`npx tsx`) because TrueCar blocks Bun's TLS fingerprint; `npx` downloads `tsx` on first use
-- [Python](https://python.org) 3.10+ as `python` on the PATH, with the `nodriver` package, and Google Chrome installed (for Tesla, Edmunds and Cars.com; nodriver opens a visible Chrome window)
+- [Python](https://python.org) 3.10+ as `python` on the PATH, with the `nodriver` package, and Google Chrome installed (for Tesla, Edmunds, Cars.com and Autotrader; nodriver opens a visible Chrome window)
 - `curl` on the PATH (used by enrichment)
 - API keys for the API sources you want to use (see Configure)
 
@@ -179,7 +179,7 @@ src/
   scraper/
     marketcheck.ts       MarketCheck REST API
     auto-dev.ts          Auto.dev REST API
-    autotrader.ts        Autotrader JSON endpoint (multi-sort), Playwright fallback
+    autotrader.ts        Autotrader (nodriver subprocess, search-page data)
     tesla.ts             Tesla inventory (nodriver subprocess)
     truecar.ts           TrueCar (fetch + Cheerio, Next.js page state, JSON-LD fallback)
     edmunds.ts           Edmunds (nodriver subprocess, page state; per-listing re-check)
@@ -205,6 +205,7 @@ scripts/
   edmunds-fetch.py       Python nodriver scraper for Edmunds search pages
   edmunds-vdp-fetch.py   Python nodriver scraper for single Edmunds listings
   cars-com-fetch.py      Python nodriver scraper for Cars.com
+  autotrader-fetch.py    Python nodriver scraper for Autotrader search pages
 public/
   index.html             Single-file dashboard (AG Grid + vanilla JS)
 tests/                   bun test suites
