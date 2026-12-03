@@ -22,10 +22,10 @@ async function merge(...raws: RawListing[]) {
 }
 
 describe("placeholders", () => {
-  test("primary 'Unspecified' + secondary 'Black' (no stored row) merges to Black and fails the interior rule", async () => {
+  test("primary 'Unspecified' + secondary 'Black' (no stored row) merges to Black and stays visible", async () => {
     const l = await merge(raw({ source: "tesla", interiorColor: "Unspecified" }), raw({ source: "edmunds", interiorColor: "Black" }));
     expect(l.interiorColor).toBe("Black");
-    expect(filterListings([l])).toEqual([]);
+    expect(filterListings([l]).length).toBe(1);
   });
   test("control: a White interior passes the same filter", async () => {
     const l = await merge(raw({ source: "tesla", interiorColor: "Unspecified" }), raw({ source: "edmunds", interiorColor: "White" }));

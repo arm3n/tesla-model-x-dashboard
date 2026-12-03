@@ -165,6 +165,13 @@ export function withTimeout(
   });
 }
 
+/** "N listings (P Plaid, L Long Range, U trim unknown)"; other trim labels count as unknown. */
+export function trimSummary(listings: { trim: string }[]): string {
+  const plaid = listings.filter((l) => l.trim === "Plaid").length;
+  const lr = listings.filter((l) => l.trim === "Long Range").length;
+  return `${listings.length} listings (${plaid} Plaid, ${lr} Long Range, ${listings.length - plaid - lr} trim unknown)`;
+}
+
 export interface RefreshOptions {
   /** Scraper table to run (tests inject stubs). Defaults to SCRAPERS. */
   scrapers?: ScraperDef[];
@@ -298,15 +305,14 @@ export async function refresh(
   stats.total = normalized.length;
   log(`${normalized.length} unique listings after deduplication`);
 
-  // Remove non-Plaid before upserting (VIN-based trim is authoritative)
-  const plaidOnly = normalized.filter(l => !l.trim || l.trim === "Plaid");
-  log(`${plaidOnly.length} Plaid listings (${normalized.length - plaidOnly.length} non-Plaid removed)`);
+  // Every Model X trim is stored; trim comes from the VIN (Plaid / Long Range)
+  log(trimSummary(normalized));
 
   // Nothing is deactivated: cars not seen in this run simply keep their old
   // lastSeen and drop out of the default view after SEEN_WINDOW_DAYS.
-  if (plaidOnly.length > 0) {
+  if (normalized.length > 0) {
     log("Saving to database...");
-    upsertListings(plaidOnly);
+    upsertListings(normalized);
 
     // Fill blanks from cached enrichment data (dealer site data)
     applyEnrichmentCache();
@@ -324,7 +330,7 @@ export async function refresh(
 
   // Per-source dedup count: VINs whose winning record came from that source
   const dedupBySource: Record<string, number> = {};
-  for (const l of plaidOnly) dedupBySource[l.source] = (dedupBySource[l.source] || 0) + 1;
+  for (const l of normalized) dedupBySource[l.source] = (dedupBySource[l.source] || 0) + 1;
 
   // Write scraper logs
   const ts = new Date().toISOString();
@@ -535,17 +541,16 @@ export async function refreshVins(
 
   let updated = 0;
   if (allRaw.length > 0) {
-    // Normalize and upsert (Plaid only)
+    // Normalize and upsert (every trim)
     const existing = getExistingListingsMap();
     const normalized = await normalize(allRaw, existing);
-    const plaidOnly = normalized.filter(l => !l.trim || l.trim === "Plaid");
-    log(`Upserting ${plaidOnly.length} listing(s)...`);
-    if (plaidOnly.length > 0) {
-      upsertListings(plaidOnly);
+    log(`Upserting ${normalized.length} listing(s)...`);
+    if (normalized.length > 0) {
+      upsertListings(normalized);
       applyEnrichmentCache();
       applyListingOverrides();
     }
-    updated = plaidOnly.length;
+    updated = normalized.length;
   } else {
     log("No results to update.");
   }

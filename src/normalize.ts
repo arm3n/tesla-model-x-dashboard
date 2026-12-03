@@ -2,7 +2,7 @@ import type { Listing, RawListing, Source } from "./scraper/types.ts";
 import { checkHw4, getSeatCountFromVin, getTrimFromVin } from "./vin/hw4-check.ts";
 import { decodeOptionCodes } from "./vin/option-codes.ts";
 import { computeCompleteness } from "./completeness.ts";
-import { isEmptyValue, isBadTitle, isBlackInterior, parsePrice, parseMileage } from "./rules.ts";
+import { isEmptyValue, isBadTitle, parsePrice, parseMileage } from "./rules.ts";
 
 function detectSeatCount(raw: RawListing): number | null {
   // VIN position 6 is the most reliable source (Tesla's NHTSA filing)
@@ -201,16 +201,13 @@ export const SEEN_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
 
 /**
  * The one dashboard rule. A listing passes only if: HW4 is confirmed, likely,
- * uncertain or "ask dealer"; the interior is not black; seats are 6 or
- * unknown; trim is Plaid or empty; 1000 <= price <= 85000; mileage <= 50000;
- * the title is not bad; there is no reported accident; and it was seen within
- * 14 days of `now`.
+ * uncertain or "ask dealer"; seats are 6 or unknown; 1000 <= price <= 85000;
+ * mileage <= 50000; the title is not bad; there is no reported accident; and
+ * it was seen within 14 days of `now`. Every trim and interior colour passes.
  */
-export function isBuyable(l: Pick<Listing, "hw4Status" | "interiorColor" | "seatCount" | "trim" | "price" | "mileage" | "titleStatus" | "accidentHistory" | "lastSeen">, now: number = Date.now()): boolean {
+export function isBuyable(l: Pick<Listing, "hw4Status" | "seatCount" | "price" | "mileage" | "titleStatus" | "accidentHistory" | "lastSeen">, now: number = Date.now()): boolean {
   if (!BUYABLE_HW4.has(l.hw4Status)) return false;
-  if (isBlackInterior(l.interiorColor)) return false;
   if (l.seatCount != null && l.seatCount !== 6) return false;
-  if (l.trim && l.trim !== "Plaid") return false;
   if (!(l.price >= 1000 && l.price <= 85_000)) return false;
   if (l.mileage > 50_000) return false;
   if (isBadTitle(l.titleStatus)) return false;

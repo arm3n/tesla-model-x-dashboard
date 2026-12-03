@@ -263,7 +263,7 @@ describe("listings and sources", () => {
     const old = new Date(Date.now() - 20 * 86400000).toISOString();
     upsertListings([
       listing({ lastSeen: old }),
-      listing({ vin: "7SAXCBE61RF000002", lastSeen: old, interiorColor: "Black" }), // fails another rule too
+      listing({ vin: "7SAXCBE61RF000002", lastSeen: old, seatCount: 7 }), // fails another rule too
       listing({ vin: "7SAXCBE62RF000003" }), // fresh
     ]);
     const body = await (await handler()(req("GET", "/api/listings"))).json() as any;
