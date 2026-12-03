@@ -137,9 +137,11 @@ export async function scrapeTesla(
 
   // Internal timeout — kill subprocess tree (Python + Chrome children)
   let timedOut = false;
+  // Settles once the whole process group is gone (Linux) or taskkill returned (Windows)
+  let cleanup: Promise<void> = Promise.resolve();
   const timer = setTimeout(() => {
     timedOut = true;
-    killProcessTree(proc.pid);
+    cleanup = killProcessTree(proc.pid);
     console.error(`[Tesla] Timed out after ${d.timeoutMs / 1000}s — killed subprocess tree`);
   }, d.timeoutMs);
 
@@ -218,6 +220,8 @@ export async function scrapeTesla(
   clearTimeout(timer);
 
   if (timedOut) {
+    // Report the timeout only after every child (Chrome included) has stopped
+    await cleanup;
     throw new ScraperTimeoutError(
       `[Tesla] Timed out after ${d.timeoutMs / 1000}s with ${results.length} partial listings`,
     );

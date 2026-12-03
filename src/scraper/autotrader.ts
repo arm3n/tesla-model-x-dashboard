@@ -81,9 +81,11 @@ export async function scrapeAutotrader(
   // Internal timeout (500 s) kills the process tree (Python + Chrome). The
   // fetcher's own --timeout (480 s) fires first; refresh.ts allows 530 s.
   let timedOut = false;
+  // Settles once the whole process group is gone (Linux) or taskkill returned (Windows)
+  let cleanup: Promise<void> = Promise.resolve();
   const timer = setTimeout(() => {
     timedOut = true;
-    killProcessTree(proc.pid);
+    cleanup = killProcessTree(proc.pid);
     const tmsg = `[Autotrader] Timed out after ${d.timeoutMs / 1000}s — killed subprocess tree`;
     console.error(tmsg);
     onProgress?.(tmsg);
@@ -159,6 +161,8 @@ export async function scrapeAutotrader(
   clearTimeout(timer);
 
   if (timedOut) {
+    // Report the timeout only after every child (Chrome included) has stopped
+    await cleanup;
     throw new ScraperTimeoutError(
       `[Autotrader] Timed out after ${d.timeoutMs / 1000}s with ${results.length} partial listings`,
     );

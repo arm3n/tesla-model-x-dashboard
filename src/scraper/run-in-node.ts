@@ -76,9 +76,11 @@ export async function runScraperInNode(
 
     // Kill the whole tree (node -> browser) before the refresh-level timeout
     let timedOut = false;
+    // Settles once the whole process group is gone (Linux) or taskkill returned (Windows)
+    let cleanup: Promise<void> = Promise.resolve();
     const timer = setTimeout(() => {
       timedOut = true;
-      killProcessTree(proc.pid);
+      cleanup = killProcessTree(proc.pid);
     }, o.timeoutMs);
 
     const streamed: RawListing[] = [];
@@ -152,6 +154,8 @@ export async function runScraperInNode(
     const errTail = stderr.trim().slice(-300);
 
     if (timedOut) {
+      // Report the timeout only after every child (Chrome included) has stopped
+      await cleanup;
       throw new ScraperTimeoutError(
         `Subprocess timed out after ${o.timeoutMs / 1000}s with ${streamed.length} partial listings`,
       );

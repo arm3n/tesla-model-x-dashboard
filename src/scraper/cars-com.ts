@@ -76,9 +76,11 @@ export async function scrapeCarsCom(
   // Internal timeout (295s) — kill subprocess tree (Python + Chrome children)
   // Outer timeout in refresh.ts is 325s (30s gap for process tree cleanup)
   let timedOut = false;
+  // Settles once the whole process group is gone (Linux) or taskkill returned (Windows)
+  let cleanup: Promise<void> = Promise.resolve();
   const timer = setTimeout(() => {
     timedOut = true;
-    killProcessTree(proc.pid);
+    cleanup = killProcessTree(proc.pid);
     const tmsg = `[Cars.com] Timed out after ${d.timeoutMs / 1000}s — killed subprocess tree`;
     console.error(tmsg);
     onProgress?.(tmsg);
@@ -167,6 +169,8 @@ export async function scrapeCarsCom(
   clearTimeout(timer);
 
   if (timedOut) {
+    // Report the timeout only after every child (Chrome included) has stopped
+    await cleanup;
     throw new ScraperTimeoutError(
       `[Cars.com] Timed out after ${d.timeoutMs / 1000}s with ${results.length} partial listings`,
     );

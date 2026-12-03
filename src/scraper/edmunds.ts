@@ -125,9 +125,11 @@ export async function scrapeEdmunds(
 
   // Internal timeout — kill subprocess tree (Python + Chrome children)
   let timedOut = false;
+  // Settles once the whole process group is gone (Linux) or taskkill returned (Windows)
+  let cleanup: Promise<void> = Promise.resolve();
   const timer = setTimeout(() => {
     timedOut = true;
-    killProcessTree(proc.pid);
+    cleanup = killProcessTree(proc.pid);
     const tmsg = `[Edmunds] Timed out after ${d.timeoutMs / 1000}s — killed subprocess tree`;
     console.error(tmsg);
     onProgress?.(tmsg);
@@ -218,6 +220,8 @@ export async function scrapeEdmunds(
   clearTimeout(timer);
 
   if (timedOut) {
+    // Report the timeout only after every child (Chrome included) has stopped
+    await cleanup;
     throw new ScraperTimeoutError(
       `[Edmunds] Timed out after ${d.timeoutMs / 1000}s with ${results.length} partial listings`,
     );
@@ -362,10 +366,12 @@ export async function scrapeEdmundsVdp(
 
   // Timeout — kill subprocess tree (Python + Chrome children)
   let timedOut = false;
+  // Settles once the whole process group is gone (Linux) or taskkill returned (Windows)
+  let cleanup: Promise<void> = Promise.resolve();
   const timeoutMsg = `Timed out after ${d.timeoutMs / 1000}s`;
   const timer = setTimeout(() => {
     timedOut = true;
-    killProcessTree(proc.pid);
+    cleanup = killProcessTree(proc.pid);
     const tmsg = `[Edmunds VDP] ${timeoutMsg} — killed subprocess tree`;
     console.error(tmsg);
     onProgress?.(tmsg);
@@ -421,6 +427,8 @@ export async function scrapeEdmundsVdp(
 
   const result: VdpResult = parseVdpOutput(requested, stdout);
   if (timedOut) {
+    // Report the timeout only after every child (Chrome included) has stopped
+    await cleanup;
     result.timedOut = true;
     result.error = timeoutMsg;
   } else if (exitCode !== 0) {
