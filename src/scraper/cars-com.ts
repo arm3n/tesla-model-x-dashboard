@@ -1,7 +1,7 @@
 import { ScraperIncompleteError, ScraperTimeoutError, type RawListing } from "./types.ts";
 import { resolve, dirname } from "path";
 import { fileURLToPath } from "url";
-import { killProcessTree } from "./process-util.ts";
+import { killProcessTree, SPAWN_GROUP } from "./process-util.ts";
 import { MODEL_YEAR_RANGE } from "./model-years.ts";
 
 const __dir =
@@ -70,6 +70,7 @@ export async function scrapeCarsCom(
     stdout: "pipe",
     stderr: "pipe",
     env: { ...process.env },
+    ...SPAWN_GROUP,
   });
 
   // Internal timeout (295s) — kill subprocess tree (Python + Chrome children)

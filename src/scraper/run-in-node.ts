@@ -1,7 +1,7 @@
 import { resolve, dirname } from "path";
 import { fileURLToPath } from "url";
 import { ScraperIncompleteError, ScraperTimeoutError, type RawListing } from "./types.ts";
-import { killProcessTree } from "./process-util.ts";
+import { killProcessTree, SPAWN_GROUP } from "./process-util.ts";
 
 // Compatible with both Bun (import.meta.dir) and Node.js (import.meta.url)
 const __dir =
@@ -71,6 +71,7 @@ export async function runScraperInNode(
       stdout: "pipe",
       stderr: "pipe",
       env: { ...process.env },
+      ...SPAWN_GROUP,
     });
 
     // Kill the whole tree (node -> browser) before the refresh-level timeout

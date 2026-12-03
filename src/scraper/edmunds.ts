@@ -1,7 +1,7 @@
 import { ScraperTimeoutError, type RawListing } from "./types.ts";
 import { resolve, dirname } from "path";
 import { fileURLToPath } from "url";
-import { killProcessTree } from "./process-util.ts";
+import { killProcessTree, SPAWN_GROUP } from "./process-util.ts";
 import { MODEL_YEAR_RANGE } from "./model-years.ts";
 
 const __dir =
@@ -120,6 +120,7 @@ export async function scrapeEdmunds(
     stdout: "pipe",
     stderr: "pipe",
     env: { ...process.env },
+    ...SPAWN_GROUP,
   });
 
   // Internal timeout — kill subprocess tree (Python + Chrome children)
@@ -351,6 +352,7 @@ export async function scrapeEdmundsVdp(
       stdout: "pipe",
       stderr: "pipe",
       env: { ...process.env },
+      ...SPAWN_GROUP,
     });
   } catch (err) {
     const error = `Could not start fetcher: ${String(err).slice(0, 200)}`;
