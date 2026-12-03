@@ -5,7 +5,11 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { getDb, closeDb, getScraperLogs } from "../src/db.ts";
 import { refresh, type ScraperDef } from "../scripts/refresh.ts";
-import { scrapeTrueCar, extractFromApollo, extractFromHtml, searchLine, type TrueCarDeps } from "../src/scraper/truecar.ts";
+import {
+  scrapeTrueCar, extractFromApollo, extractFromHtml, searchLine, type TrueCarDeps,
+  truecarPageUrl, truecarLimits, TRUECAR_MAX_PAGES, TRUECAR_RUNNER_TIMEOUT_MS, TRUECAR_RUNNER_OPTS, SEARCH_RADIUS_MILES,
+} from "../src/scraper/truecar.ts";
+import { SCRAPERS } from "../scripts/refresh.ts";
 import { ScraperIncompleteError } from "../src/scraper/types.ts";
 
 const TMP = mkdtempSync(join(tmpdir(), "tmxd-truecar-"));
@@ -74,11 +78,53 @@ describe("scrapeTrueCar page loop", () => {
     await expect(scrapeTrueCar(undefined, undefined, site.deps)).rejects.toThrow(/Fetch failed on page 1/);
   });
 
-  test("the 20-page cap with new cars on page 20 throws ScraperIncompleteError", async () => {
+  test("the page cap with new cars on the last page throws ScraperIncompleteError", async () => {
     const site = fakeSite(Array(25).fill(5));
     const err = await scrapeTrueCar(undefined, undefined, site.deps).catch((e) => e);
     expect(err).toBeInstanceOf(ScraperIncompleteError);
-    expect(site.calls).toBe(20);
+    expect(site.calls).toBe(TRUECAR_MAX_PAGES);
+  });
+
+  test("every page request carries the 5,000-mile radius", async () => {
+    const urls: string[] = [];
+    const site = fakeSite([30, 30, 5]);
+    const deps = { ...site.deps, fetch: async (u: string, i?: RequestInit) => { urls.push(u); return site.deps.fetch(u, i); } };
+    await scrapeTrueCar(undefined, undefined, deps);
+    expect(urls.length).toBe(4);
+    for (const u of urls) expect(new URL(u).searchParams.get("searchRadius")).toBe("5000");
+    expect(urls.map((u) => new URL(u).searchParams.get("page"))).toEqual([null, "2", "3", "4"]);
+  });
+});
+
+describe("TrueCar nationwide search and limits", () => {
+  test("page URLs keep the radius, add page after page 1, and have one '?'", () => {
+    expect(SEARCH_RADIUS_MILES).toBe(5000);
+    const p1 = truecarPageUrl(1);
+    expect(p1.endsWith("/max-mileage-50000/?searchRadius=5000")).toBe(true);
+    for (const n of [2, 3]) {
+      const u = truecarPageUrl(n);
+      expect(u.split("?").length).toBe(2);
+      expect(new URL(u).searchParams.get("searchRadius")).toBe("5000");
+      expect(new URL(u).searchParams.get("page")).toBe(String(n));
+    }
+  });
+
+  test("limits: pages = ceil(total / 30) + 2; timeout = pages x 23.5 s; refresh ceiling = timeout + 15 s", () => {
+    expect(TRUECAR_MAX_PAGES).toBe(9); // ceil(189 / 30) + 2
+    expect(TRUECAR_RUNNER_TIMEOUT_MS).toBe(9 * 23_500);
+    expect(SCRAPERS.find((s) => s.key === "truecar")!.timeout).toBe(9 * 23_500 + 15_000);
+    expect(truecarLimits(30, 30)).toEqual({ maxPages: 3, runnerTimeoutMs: 3 * 23_500 });
+  });
+
+  test("a total too large for 300 s is cut to the pages that fit", () => {
+    const big = truecarLimits(5000, 30); // wants 50 pages
+    expect(big.maxPages).toBe(12); // floor(300 / 23.5)
+    expect(big.runnerTimeoutMs).toBe(12 * 23_500);
+    expect(big.runnerTimeoutMs).toBeLessThanOrEqual(300_000);
+  });
+
+  test("TrueCar runs in Node with no retry", () => {
+    expect(TRUECAR_RUNNER_OPTS).toEqual({ retries: 0, timeoutMs: TRUECAR_RUNNER_TIMEOUT_MS });
   });
 });
 
@@ -352,12 +398,13 @@ describe("TrueCar Apollo paging", () => {
     expect(r.calls).toBe(3);
   });
 
-  test("20 pages where page 20 says hasNextPage false: 20 fetches, no cap error", async () => {
-    const pages = Array.from({ length: 20 }, (_, p) => apolloHtml({ ids: ids(p * 5, 5), hasNextPage: p < 19 }));
+  test("as many pages as the cap, where the last says hasNextPage false: no cap error", async () => {
+    const n = TRUECAR_MAX_PAGES;
+    const pages = Array.from({ length: n }, (_, p) => apolloHtml({ ids: ids(p * 5, 5), hasNextPage: p < n - 1 }));
     const r = await run(pages);
     expect(r.error).toBeNull();
-    expect(r.calls).toBe(20);
-    expect(r.cars.length).toBe(100);
+    expect(r.calls).toBe(n);
+    expect(r.cars.length).toBe(n * 5);
   });
 });
 

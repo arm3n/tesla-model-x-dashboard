@@ -113,6 +113,13 @@ describe("runScraperInNode", () => {
     expect(f.runs()).toBe(1);
   });
 
+  test("with retries: 0 (TrueCar), a first-page failure makes exactly one attempt and is reported", async () => {
+    const f = fake([], 1, { stderr: "[pw-runner] Error running truecar: [TrueCar] Page 1 returned 403" });
+    const err = await runScraperInNode("truecar", undefined, { ...f.opts, retries: 0 }).catch((e) => e);
+    expect(String(err)).toMatch(/exited with code 1|Page 1 returned 403/);
+    expect(f.runs()).toBe(1);
+  });
+
   test("an error exit with no pages is retried once, then throws", async () => {
     const f = fake([], 1);
     await expect(runScraperInNode("truecar", undefined, f.opts)).rejects.toThrow(/exited with code 1/);
