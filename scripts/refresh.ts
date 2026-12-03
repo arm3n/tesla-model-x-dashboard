@@ -72,7 +72,7 @@ export const SCRAPERS: ScraperDef[] = [
   { name: "Tesla Inventory", key: "tesla", fn: scrapeTesla, timeout: 180_000 },
   { name: "MarketCheck", key: "marketcheck", fn: scrapeMarketCheck, timeout: 120_000 },
   { name: "Auto.dev", key: "autoDev", fn: scrapeAutoDev, timeout: 180_000 },
-  { name: "Autotrader", key: "autotrader", fn: scrapeAutotrader, timeout: 180_000 },
+  { name: "Autotrader", key: "autotrader", fn: scrapeAutotrader, timeout: 530_000 },
   { name: "TrueCar", key: "truecar", fn: scrapeTrueCar, timeout: 60_000 },
   { name: "Edmunds", key: "edmunds", fn: scrapeEdmunds, timeout: 180_000 },
   { name: "eBay Motors", key: "ebay", fn: scrapeEbayMotors, timeout: 30_000 },

@@ -1,4 +1,4 @@
-// R3: the real Python fetchers (tesla, edmunds, cars.com) run under a fake
+// R3: the real Python fetchers (tesla, edmunds, cars.com, autotrader) run under a fake
 // `nodriver` module, through their real TS wrappers via deps.cmd. Each case
 // checks the exit status the wrapper throws and the reason text it carries.
 import { describe, test, expect, afterAll } from "bun:test";
@@ -8,7 +8,8 @@ import { join, resolve } from "path";
 import { scrapeTesla } from "../src/scraper/tesla.ts";
 import { scrapeEdmunds } from "../src/scraper/edmunds.ts";
 import { scrapeCarsCom } from "../src/scraper/cars-com.ts";
-import { ScraperIncompleteError } from "../src/scraper/types.ts";
+import { scrapeAutotrader } from "../src/scraper/autotrader.ts";
+import { ScraperIncompleteError, ScraperTimeoutError } from "../src/scraper/types.ts";
 import type { RawListing } from "../src/scraper/types.ts";
 
 const ROOT = resolve(import.meta.dir, "..");
@@ -16,6 +17,7 @@ const SCRIPTS = {
   tesla: join(ROOT, "scripts", "tesla-fetch.py"),
   edmunds: join(ROOT, "scripts", "edmunds-fetch.py"),
   cars: join(ROOT, "scripts", "cars-com-fetch.py"),
+  autotrader: join(ROOT, "scripts", "autotrader-fetch.py"),
 };
 const TMP = mkdtempSync(join(tmpdir(), "tmxd-fetchers-"));
 afterAll(() => {
@@ -39,6 +41,7 @@ class Tee:
     def flush(self): self.a.flush(); self.f.flush()
 sys.stderr = Tee(sys.stderr, S["stderr_log"])
 
+real_sleep = asyncio.sleep
 async def no_sleep(*_a, **_k): return None
 asyncio.sleep = no_sleep
 
@@ -116,8 +119,82 @@ class Page:
         resp = S["api"].get(str(offset))
         return [Value(json.dumps(resp))] if resp is not None else [Value(None)]
 
+# Autotrader: pages keyed by page number (firstRecord / 25 + 1). A page spec:
+# ids (organic), extra (sponsored), total, current (default N), status (default 200),
+# challenge, title, missing (a field to drop), bad (field -> value), stale_polls,
+# nonstring_polls, empty_polls (polls with an empty title and no data), unresolved, hang.
+def at_item(i):
+    return {"vin": vin(i), "year": 2024, "mileage": {"value": "1,000"}, "pricingDetail": {"salePrice": 70000 + i},
+            "ownerId": 1, "ownerName": "Dealer", "vdpBaseUrl": "/cars-for-sale/vehicle/%d" % i,
+            "trim": {"code": "TESMODX|Plaid"}, "vhrPreview": ["NO_SALVAGE_TITLE", "NO_ACCIDENTS_REPORTED"]}
+
+def at_scripts(spec, n):
+    ids = spec.get("ids", [])
+    inv = {str(i): at_item(i) for i in ids + spec.get("extra", [])}
+    for i in S.get("drop", []):
+        if str(i) in inv:
+            inv[str(i)]["vin"] = "5YJSA1E40PF%06d" % i
+    for i in spec.get("unresolved", []):
+        inv.pop(str(i), None)
+    pd = {"inventory": inv, "owners": {"1": {"location": {"address": {"city": "Austin", "state": "TX"}}}},
+          "inventoryIds": ids, "totalResultCount": spec.get("total", S.get("total", 0)),
+          "currentPage": spec.get("current", n)}
+    if spec.get("missing"):
+        pd.pop(spec["missing"], None)
+    pd.update(spec.get("bad", {}))
+    text = "caf\u00e9 \u1160"
+    stream = "79:T%x,%s" % (len(text.encode("utf-8")), text) + "17:" + json.dumps({"props": {"pageData": pd}}) + "\n"
+    return ["(self.__next_f=self.__next_f||[]).push([0])", "self.__next_f.push([1," + json.dumps(stream) + "])"]
+
+class ATTab:
+    def __init__(self):
+        self.target = types.SimpleNamespace(target_id="main")
+        self.handlers = []
+        self.url = "about:blank"
+        self.stale = False
+        self.polls = 0
+    def n(self):
+        m = re.search(r"[?&]firstRecord=(\d+)", self.url)
+        return int(m.group(1)) // 25 + 1 if m else 1
+    def spec(self):
+        return S["pages"][self.n() - 1] if self.n() <= len(S["pages"]) else {"ids": []}
+    def add_handler(self, ev, fn): self.handlers.append(fn)
+    async def send(self, cmd):
+        if isinstance(cmd, tuple) and cmd[0] == "navigate":
+            self.url = cmd[1]
+            self.polls = 0
+            print("[harness] nav " + self.url, file=sys.stderr)
+            st = self.spec().get("status", 200)
+            ev = types.SimpleNamespace(type_="Document", frame_id="main", response=types.SimpleNamespace(status=st))
+            for h in self.handlers: h(ev)
+        return None
+    async def evaluate(self, expr, return_by_value=False):
+        if expr.startswith("window.__at_prev = 1"):
+            self.stale = True
+            return 1
+        if "__at_prev" not in expr:
+            return None
+        if self.url == "about:blank":
+            return json.dumps({"stale": False, "title": "", "challenge_hits": [], "scripts": []})
+        spec = self.spec()
+        self.polls += 1
+        if spec.get("hang"):
+            await real_sleep(30)
+        stale = self.polls <= spec.get("stale_polls", 0)
+        if stale:
+            # the old page is still mounted: its flag is set, its data would be page N-1's
+            return json.dumps({"stale": True, "title": "old", "challenge_hits": [], "scripts": []})
+        if self.polls <= spec.get("nonstring_polls", 0):
+            return {"not": "a string"}
+        if self.polls <= spec.get("empty_polls", 0):
+            return json.dumps({"stale": False, "title": "", "challenge_hits": [], "scripts": []})
+        hits = ["captcha-delivery.com"] if spec.get("challenge") else []
+        scripts = [] if spec.get("nodata") else at_scripts(spec, self.n())
+        return json.dumps({"stale": False, "title": spec.get("title", "Used Tesla Model X - Autotrader"),
+                           "challenge_hits": hits, "scripts": scripts})
+
 class Browser:
-    async def get(self, url): return Page(url)
+    async def get(self, url): return ATTab() if S["kind"] == "autotrader" else Page(url)
     def stop(self): pass
 
 fake = types.ModuleType("nodriver")
@@ -125,7 +202,12 @@ async def start(**_k):
     if "crash_on_start" in S: raise RuntimeError(S["crash_on_start"])
     return Browser()
 fake.start = start
-fake.cdp = types.SimpleNamespace(runtime=types.SimpleNamespace(evaluate=lambda **k: k["expression"]))
+fake.cdp = types.SimpleNamespace(
+    runtime=types.SimpleNamespace(evaluate=lambda **k: k["expression"]),
+    page=types.SimpleNamespace(navigate=lambda url: ("navigate", url)),
+    network=types.SimpleNamespace(enable=lambda: ("enable",), ResponseReceived="ResponseReceived",
+                                  ResourceType=types.SimpleNamespace(DOCUMENT="Document")),
+)
 sys.modules["nodriver"] = fake
 sys.argv = [script] + rest
 runpy.run_path(script, run_name="__main__")
@@ -135,15 +217,16 @@ let n = 0;
 type Kind = keyof typeof SCRIPTS;
 type Run = { err: unknown; cars: RawListing[]; stderr: string };
 
-async function run(kind: Kind, scenario: Record<string, unknown>): Promise<Run> {
+async function run(kind: Kind, scenario: Record<string, unknown>, args: string[] = []): Promise<Run> {
   const id = ++n;
   const scen = join(TMP, `s${id}.json`);
   const log = join(TMP, `s${id}.stderr.txt`);
   writeFileSync(scen, JSON.stringify({ kind, stderr_log: log, ...scenario }));
-  const deps = { cmd: ["python", "-I", HARNESS, SCRIPTS[kind], scen], timeoutMs: 60_000 };
+  const deps = { cmd: ["python", "-I", HARNESS, SCRIPTS[kind], scen, ...args], timeoutMs: 60_000 };
   const cars: RawListing[] = [];
   const onBatch = (b: RawListing[]) => cars.push(...b);
-  const fn = kind === "tesla" ? scrapeTesla : kind === "edmunds" ? scrapeEdmunds : scrapeCarsCom;
+  const fn = kind === "tesla" ? scrapeTesla : kind === "edmunds" ? scrapeEdmunds
+    : kind === "autotrader" ? scrapeAutotrader : scrapeCarsCom;
   let err: unknown = null;
   try {
     await fn(undefined, onBatch, deps);
@@ -500,6 +583,203 @@ describe("cars-com-fetch.py", () => {
       expect(r.cars.length).toBe(3);
       expect(r.stderr).toContain("new VINs 3, waiting for detail 0, metadata page n/a, total_pages n/a, total_listings n/a");
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Autotrader (scraper plan v6 + addendum 1 v4): pages are loaded at firstRecord=(N-1)*25,
+// never through a link. A page is {ids, extra, total, ...}; ids are organic, extra sponsored.
+describe("autotrader-fetch.py", () => {
+  const ids = (a: number, b: number) => range(a, b);
+  const navs = (r: Run) => r.stderr.split(/\r?\n/).filter((l) => l.startsWith("[harness] nav ")).map((l) => l.slice(14));
+  const vinsOf = (r: Run) => r.cars.map((c) => c.vin);
+  const two = (args: string[] = []) => ["--max-pages", "2", ...args];
+
+  test("healthy 3-page run (total 55): pages 2 and 3 at firstRecord 25 and 50, sponsored kept but not counted, exit 0", async () => {
+    const r = await run("autotrader", { total: 55, pages: [
+      { ids: ids(0, 25) }, { ids: ids(25, 50), extra: ids(900, 908) }, { ids: ids(50, 55) }] });
+    expectHealthy(r);
+    const n = navs(r);
+    expect(n.length).toBe(3);
+    expect(n[0]).not.toContain("firstRecord");
+    expect(n[1]).toMatch(/&firstRecord=25$/);
+    expect(n[2]).toMatch(/&firstRecord=50$/);
+    expect(r.cars.length).toBe(63);
+    expect(new Set(vinsOf(r)).size).toBe(63);
+  });
+
+  test("page 1 valid, total 230, --max-pages 2: page 2 at firstRecord=25, exit 6, both pages kept", async () => {
+    const r = await run("autotrader", { total: 230, pages: [{ ids: ids(0, 25) }, { ids: ids(25, 50) }] }, two());
+    expect(r.err).toBeInstanceOf(ScraperIncompleteError);
+    expect(String(r.err)).toMatch(/FAILED: page cap: stopped at 2 pages, 50 of 230 results/);
+    expect(navs(r).length).toBe(2);
+    expect(r.cars.length).toBe(50);
+  });
+
+  test("healthy control: a dropped card and a cross-page duplicate leave seen VINs below the total, exit 0", async () => {
+    // page 2's sponsored card repeats a page-1 VIN; one organic id is a non-Model-X VIN (dropped)
+    const pages = [{ ids: ids(0, 25) }, { ids: ids(25, 30), extra: [3] }];
+    const r = await run("autotrader", { total: 30, pages, drop: [27] });
+    expectHealthy(r);
+    expect(r.cars.length).toBe(29);
+  });
+
+  test("boundary shift: page 2 shares 2 of 25 ids with page 1, accepted", async () => {
+    const r = await run("autotrader", { total: 75, pages: [{ ids: ids(0, 25) }, { ids: [23, 24, ...ids(25, 48)] }, { ids: ids(48, 73) }] });
+    expectHealthy(r);
+    expect(navs(r).length).toBe(3);
+  });
+
+  test("half rule: 13 of 25 unseen accepted, 12 of 25 rejected", async () => {
+    const ok = await run("autotrader", { total: 50, pages: [{ ids: ids(0, 25) }, { ids: [...ids(13, 25), ...ids(25, 38)] }] });
+    expectHealthy(ok);
+    const bad = await run("autotrader", { total: 50, pages: [{ ids: ids(0, 25) }, { ids: [...ids(12, 25), ...ids(25, 37)] }] });
+    expectError(bad, 4, /FAILED: Pagination not honoured: page 2 has 12 of 25 organic ids unseen/);
+    expect(bad.cars.length).toBe(25);
+  });
+
+  test("half rule equality: 12 of 24 unseen (total 49) is exit 4 with no further navigation; 13 of 24 is accepted", async () => {
+    const eq = await run("autotrader", { total: 49, pages: [{ ids: ids(0, 25) }, { ids: [...ids(13, 25), ...ids(25, 37)] }, { ids: ids(37, 49) }] });
+    expectError(eq, 4, /FAILED: Pagination not honoured: page 2 has 12 of 24 organic ids unseen/);
+    expect(navs(eq).length).toBe(2);
+    expect(eq.cars.length).toBe(25);
+    const ok = await run("autotrader", { total: 49, pages: [{ ids: ids(0, 25) }, { ids: [...ids(14, 25), ...ids(25, 38)] }] });
+    expectHealthy(ok);
+  });
+
+  test("page 2 repeats page 1's organic ids while its sponsored cards add new VINs: exit 4", async () => {
+    const r = await run("autotrader", { total: 50, pages: [{ ids: ids(0, 25) }, { ids: ids(0, 25), extra: ids(900, 908) }] });
+    expectError(r, 4, /FAILED: Pagination not honoured: page 2 has 0 of 25/);
+    expect(r.cars.length).toBe(25);
+  });
+
+  test("page 3 repeating page 1 after a distinct page 2: exit 4 (the check is cumulative)", async () => {
+    const r = await run("autotrader", { total: 100, pages: [{ ids: ids(0, 25) }, { ids: ids(25, 50) }, { ids: ids(0, 25) }] });
+    expectError(r, 4, /FAILED: Pagination not honoured: page 3 has 0 of 25/);
+    expect(r.cars.length).toBe(50);
+  });
+
+  test("page 2 with no organic ids while the total says more: exit 4", async () => {
+    const r = await run("autotrader", { total: 50, pages: [{ ids: ids(0, 25) }, { ids: [], extra: ids(900, 903) }] });
+    expectError(r, 4, /FAILED: Pagination not honoured: page 2 has 0 of 0/);
+    expect(r.cars.length).toBe(25);
+  });
+
+  test("currentPage wrong on page 1: exit 4, no page 2", async () => {
+    const r = await run("autotrader", { total: 230, pages: [{ ids: ids(0, 25), current: 10 }] });
+    expectError(r, 4, /FAILED: Pagination not honoured: page 1 reports currentPage 10/);
+    expect(navs(r).length).toBe(1);
+    expect(r.cars.length).toBe(0);
+  });
+
+  test("page 2 reports currentPage 1: exit 4, page 1 kept, no page 3", async () => {
+    const r = await run("autotrader", { total: 230, pages: [{ ids: ids(0, 25) }, { ids: ids(25, 50), current: 1 }] });
+    expectError(r, 4, /FAILED: Pagination not honoured: page 2 reports currentPage 1/);
+    expect(navs(r).length).toBe(2);
+    expect(r.cars.length).toBe(25);
+  });
+
+  test("page 1 with no cards: total above 0 is exit 4, total 0 is exit 0", async () => {
+    const more = await run("autotrader", { total: 10, pages: [{ ids: [] }] });
+    expectError(more, 4, /FAILED: Page 1 has no results but the total is 10/);
+    const none = await run("autotrader", { total: 0, pages: [{ ids: [] }] });
+    expectHealthy(none);
+    expect(none.cars.length).toBe(0);
+  });
+
+  for (const page of [1, 2]) {
+    test(`missing or ill-typed page data on page ${page}: exit 5, earlier pages kept`, async () => {
+      const bads: Record<string, unknown>[] = [
+        { missing: "currentPage" }, { missing: "totalResultCount" }, { missing: "inventoryIds" }, { missing: "inventory" },
+        { bad: { totalResultCount: -1 } }, { bad: { totalResultCount: true } }, { bad: { currentPage: "1" } },
+        { unresolved: [page === 1 ? 3 : 30] }, { nodata: true },
+      ];
+      for (const b of bads) {
+        const pages = page === 1 ? [{ ids: ids(0, 25), ...b }] : [{ ids: ids(0, 25) }, { ids: ids(25, 50), ...b }];
+        const r = await run("autotrader", { total: 100, pages });
+        expectError(r, 5, new RegExp(`FAILED: No page data on page ${page}: page data missing`));
+        expect(r.cars.length).toBe(page === 1 ? 0 : 25);
+      }
+    });
+  }
+
+  test("stale document: page 2's first polls still see page 1 mounted; the run waits and reads page 2", async () => {
+    const r = await run("autotrader", { total: 50, pages: [{ ids: ids(0, 25) }, { ids: ids(25, 50), stale_polls: 3 }] });
+    expectHealthy(r);
+    expect(r.cars.length).toBe(50);
+  });
+
+  test("stale for every poll: exit 5 (the page did not load), never page 1's data", async () => {
+    const r = await run("autotrader", { total: 50, pages: [{ ids: ids(0, 25) }, { ids: ids(25, 50), stale_polls: 99 }] });
+    expectError(r, 5, /FAILED: No page data on page 2: page data missing \(the page did not load\)/);
+    expect(r.cars.length).toBe(25);
+  });
+
+  test("poll order: an empty title before the data does not end polling; a non-string evaluate is no data yet", async () => {
+    const r = await run("autotrader", { total: 25, pages: [{ ids: ids(0, 25), empty_polls: 2 }] });
+    expectHealthy(r);
+    const ns = await run("autotrader", { total: 25, pages: [{ ids: ids(0, 25), nonstring_polls: 2 }] });
+    expectHealthy(ns);
+    expect(ns.cars.length).toBe(25);
+  });
+
+  test("a challenge marker together with complete page data: exit 2", async () => {
+    const r = await run("autotrader", { total: 25, pages: [{ ids: ids(0, 25), challenge: true }] });
+    expectError(r, 2, /FAILED: Blocked on page 1: challenge evidence: captcha-delivery\.com/);
+    expect(navs(r).length).toBe(1);
+    expect(r.cars.length).toBe(0);
+  });
+
+  test("a challenge on page 3: exit 2, pages 1-2 kept, no retry", async () => {
+    const r = await run("autotrader", { total: 100, pages: [{ ids: ids(0, 25) }, { ids: ids(25, 50) }, { ids: ids(50, 75), challenge: true }] });
+    expectError(r, 2, /FAILED: Blocked on page 3/);
+    expect(navs(r).length).toBe(3);
+    expect(r.cars.length).toBe(50);
+  });
+
+  test("a 403 main-frame document on page 1: exit 2", async () => {
+    const r = await run("autotrader", { total: 25, pages: [{ ids: ids(0, 25), status: 403 }] });
+    expectError(r, 2, /FAILED: Blocked on page 1: HTTP 403 main-frame document/);
+    expect(r.cars.length).toBe(0);
+  });
+
+  test("no page data and an empty title after every poll: exit 2, not 5", async () => {
+    const r = await run("autotrader", { total: 25, pages: [{ ids: ids(0, 25), empty_polls: 99 }] });
+    expectError(r, 2, /FAILED: Blocked on page 1: empty title/);
+  });
+
+  test("the URL builder: page 1 without firstRecord, the years from --years, only firstRecord added later", async () => {
+    const r = await run("autotrader", { total: 50, pages: [{ ids: ids(0, 25) }, { ids: ids(25, 50) }] });
+    const [p1, p2] = navs(r);
+    expect(p1).toBe("https://www.autotrader.com/cars-for-sale/used-cars/tesla/model-x?startYear=2023&endYear=2027&maxMileage=50000&searchRadius=0&zip=10001");
+    expect(p2).toBe(p1 + "&firstRecord=25");
+  });
+
+  test("the fetcher's own --timeout: exit 7 maps to a timeout, earlier pages kept", async () => {
+    const r = await run("autotrader", { total: 100, pages: [{ ids: ids(0, 25) }, { ids: ids(25, 50), hang: true }] }, ["--timeout", "2"]);
+    expect(r.err).toBeInstanceOf(ScraperTimeoutError);
+    expect(String(r.err)).toMatch(/FAILED: Timed out after 2s/);
+    expect(r.cars.length).toBe(25);
+  }, 20_000);
+
+  test("a crash at start: exit 1 with the message", async () => {
+    const r = await run("autotrader", { crash_on_start: "chrome\n  not found", pages: [] });
+    expectError(r, 1, /FAILED: Crashed: chrome not found/);
+  });
+
+  test("first failure wins: a challenge on page 2 after page 1 is reported as the block", async () => {
+    const r = await run("autotrader", { total: 100, pages: [{ ids: ids(0, 25) }, { ids: ids(25, 50), challenge: true, current: 9 }] });
+    expectError(r, 2, /FAILED: Blocked on page 2/);
+  });
+
+  test("records carry the mapped fields through the wrapper", async () => {
+    const r = await run("autotrader", { total: 1, pages: [{ ids: [7] }] });
+    expectHealthy(r);
+    expect(r.cars[0]).toMatchObject({
+      vin: "7SAXCBE60PF000007", source: "autotrader", price: 70007, mileage: 1000, year: 2024, trim: "Plaid",
+      dealerName: "Dealer", dealerLocation: "Austin, TX", url: "https://www.autotrader.com/cars-for-sale/vehicle/7",
+      titleStatus: "clean", accidentHistory: "clean",
+    });
   });
 });
 
