@@ -54,6 +54,8 @@ export interface ScraperDef {
   enabled?: boolean;
   /** Why the source is off, shown in the dashboard and stored in its log rows. */
   disabledReason?: string;
+  /** The source drives a Chrome browser (nodriver); it counts against the browser limit. */
+  browser?: true;
 }
 
 /** The reason a scraper is disabled ("Disabled" if none is given), or null when it is enabled. */
@@ -69,16 +71,16 @@ export const SOURCE_NAME_MAP: Record<string, string> = {
 };
 
 export const SCRAPERS: ScraperDef[] = [
-  { name: "Tesla Inventory", key: "tesla", fn: scrapeTesla, timeout: 180_000 },
+  { name: "Tesla Inventory", key: "tesla", fn: scrapeTesla, timeout: 180_000, browser: true },
   { name: "MarketCheck", key: "marketcheck", fn: scrapeMarketCheck, timeout: 120_000 },
   { name: "Auto.dev", key: "autoDev", fn: scrapeAutoDev, timeout: 180_000 },
-  { name: "Autotrader", key: "autotrader", fn: scrapeAutotrader, timeout: 530_000 },
+  { name: "Autotrader", key: "autotrader", fn: scrapeAutotrader, timeout: 530_000, browser: true },
   // The runner's own kill (and its group cleanup) ends before this ceiling
   { name: "TrueCar", key: "truecar", fn: scrapeTrueCar, timeout: TRUECAR_RUNNER_TIMEOUT_MS + 15_000 },
   // 30 s above the fetcher's own timeout, for process tree cleanup (as Cars.com)
-  { name: "Edmunds", key: "edmunds", fn: scrapeEdmunds, timeout: EDMUNDS_TIMEOUT_MS + 30_000 },
+  { name: "Edmunds", key: "edmunds", fn: scrapeEdmunds, timeout: EDMUNDS_TIMEOUT_MS + 30_000, browser: true },
   { name: "eBay Motors", key: "ebay", fn: scrapeEbayMotors, timeout: 30_000 },
-  { name: "Cars.com", key: "carsCom", fn: scrapeCarsCom, timeout: 325_000 },
+  { name: "Cars.com", key: "carsCom", fn: scrapeCarsCom, timeout: 325_000, browser: true },
   {
     name: "CarGurus", key: "carGurus", fn: scrapeCarGurus, timeout: 30_000,
     enabled: false,
@@ -172,6 +174,41 @@ export function withTimeout(
   });
 }
 
+/**
+ * How many browser sources may run at once. `BROWSER_CONCURRENCY` unset or
+ * empty: no limit (returns null). A whole number >= 1: that many. Anything
+ * else: 1, with a log line (the safe value for a small server).
+ */
+export function browserLimit(raw: string | undefined, log: (msg: string) => void): number | null {
+  if (raw === undefined || raw.trim() === "") return null;
+  const t = raw.trim();
+  if (/^[0-9]+$/.test(t) && Number(t) >= 1) return Number(t);
+  log(`BROWSER_CONCURRENCY="${t.slice(0, 20)}" is not a whole number of at least 1; running one browser source at a time`);
+  return 1;
+}
+
+/** A counting gate: at most `limit` holders at once, served in the order they asked. */
+export function slotGate(limit: number | null): { acquire: () => Promise<() => void> } {
+  if (limit === null) return { acquire: async () => () => {} };
+  let free = limit;
+  const waiting: (() => void)[] = [];
+  return {
+    acquire: () => new Promise<() => void>((resolve) => {
+      let released = false;
+      const release = () => {
+        if (released) return;
+        released = true;
+        const next = waiting.shift();
+        if (next) next();
+        else free++;
+      };
+      const grant = () => resolve(release);
+      if (free > 0) { free--; grant(); }
+      else waiting.push(grant);
+    }),
+  };
+}
+
 /** How long a refresh waits for timed-out sources before it logs a warning. */
 export const DRAIN_WARN_MS = 600_000;
 
@@ -219,6 +256,8 @@ export interface RefreshOptions {
   scrapers?: ScraperDef[];
   /** When to warn while waiting for timed-out sources (tests). Defaults to DRAIN_WARN_MS. */
   drainWarnMs?: number;
+  /** Browser limit (tests). Absent: from BROWSER_CONCURRENCY; null: no limit. */
+  browserConcurrency?: number | null;
 }
 
 export async function refresh(
@@ -267,7 +306,16 @@ export async function refresh(
     onScraperStatus?.(s.name, { status: "pending", count: 0, startedAt: Date.now() });
   }
 
-  // Run scrapers with per-source timing and per-scraper timeout
+  // Browser sources wait for a free browser slot (server only, see BROWSER_CONCURRENCY);
+  // the others start at once. A slot is freed only when the source's own run has ended.
+  const limit = options.browserConcurrency !== undefined
+    ? options.browserConcurrency
+    : browserLimit(process.env.BROWSER_CONCURRENCY, log);
+  const gate = slotGate(limit);
+  if (limit !== null && activescrapers.some((s) => s.browser)) log(`Browser sources run at most ${limit} at a time`);
+
+  // Run scrapers with per-source timing and per-scraper timeout. startMs is set
+  // when the source really starts (after any wait for a browser slot).
   const scraperTimings: { scraper: ScraperDef; startMs: number }[] =
     activescrapers.map((s) => ({ scraper: s, startMs: Date.now() }));
 
@@ -277,9 +325,14 @@ export async function refresh(
   const runs: { name: string; work: Promise<void> }[] = [];
   try {
     const results = await Promise.allSettled(
-      scraperTimings.map(({ scraper }) => {
+      scraperTimings.map(async (timing) => {
+        const { scraper } = timing;
+        const release = scraper.browser ? await gate.acquire() : () => {};
+        timing.startMs = Date.now();
         onScraperStatus?.(scraper.name, { status: "running", count: 0, startedAt: Date.now() });
-        const p = withTimeout(
+        let p: ReturnType<typeof withTimeout>;
+        try {
+          p = withTimeout(
           async (partialResults, isSettled) => {
             // After a timeout the scraper may keep running; its late progress
             // must not turn the final status back into "running".
@@ -306,7 +359,13 @@ export async function refresh(
           log,
           onScraperStatus,
         );
-        runs.push({ name: scraper.name, work: p.then((r) => r.work, () => undefined) });
+        } catch (err) {
+          release();
+          throw err;
+        }
+        const work = p.then((r) => r.work, () => undefined);
+        work.then(release, release);
+        runs.push({ name: scraper.name, work });
         return p;
       })
     );
@@ -429,6 +488,8 @@ export interface RefreshVinsOptions {
   edmundsVdp?: EdmundsVdpRunner;
   /** When to warn while waiting for timed-out sources (tests). Defaults to DRAIN_WARN_MS. */
   drainWarnMs?: number;
+  /** Browser limit (tests). Absent: from BROWSER_CONCURRENCY; null: no limit. */
+  browserConcurrency?: number | null;
 }
 
 /**
@@ -455,6 +516,11 @@ export async function refreshVins(
   };
   const allScrapers = options.scrapers ?? SCRAPERS;
   const edmundsVdp: EdmundsVdpRunner = options.edmundsVdp ?? scrapeEdmundsVdp;
+  // Sources already run one after another here. With a browser limit set, a
+  // browser source that timed out must also have really stopped before the next starts.
+  const limit = options.browserConcurrency !== undefined
+    ? options.browserConcurrency
+    : browserLimit(process.env.BROWSER_CONCURRENCY, log);
 
   // Group VINs by source key
   const bySource = new Map<string, { vin: string; year: number }[]>();
@@ -574,6 +640,7 @@ export async function refreshVins(
         });
         logEntries.push({ scraper: name, sourceKey, requested, raw: matched, status, durationMs, error: run.error });
         log(`[${scraper.name}] Found ${matched.length}/${sourceVins.length} requested VIN(s)`);
+        if (limit !== null && scraper.browser) await run.work;
       }
     }
 

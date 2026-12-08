@@ -168,9 +168,9 @@ The server listens on `127.0.0.1:3000` unless `HOST` or `PORT` says otherwise.
 
 1. refuses to start when `DASHBOARD_PASSWORD` is unset or empty, so a public server always has a login;
 2. starts the virtual display and waits up to 10 s for it;
-3. runs the server with `HOST=0.0.0.0` and the database at `/data/listings.db` (mount a volume at `/data`).
+3. runs the server with `HOST=0.0.0.0` and the database at `/data/listings.db` (mount a volume at `/data`), and with `BROWSER_CONCURRENCY=1` unless the host sets it.
 
-Set `DASHBOARD_PASSWORD` (and the API keys you use) as the host's variables, never in the image. `.dockerignore` keeps `data/` and `.env` out of the build.
+Set `DASHBOARD_PASSWORD` (and the API keys you use) as the host's variables, never in the image. `BROWSER_CONCURRENCY` limits how many browser (Chrome) sources (Tesla, Autotrader, Edmunds, Cars.com) run at once; the others are not limited. Unset, as at home, there is no limit. With a limit, a refresh takes longer (up to about 25 minutes if every browser source runs to its timeout), and the page follows a job for up to 60 minutes after its live progress stream drops. `.dockerignore` keeps `data/` and `.env` out of the build.
 
 The container runs as root, so nodriver turns Chrome's sandbox off. The consequence: a browser exploit on a dealer page that a scraper visits could reach the service's API keys and the shared favorites and edits. This is accepted for a small private dashboard; don't reuse those API keys anywhere that matters more.
 

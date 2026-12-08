@@ -24,4 +24,7 @@ done
 
 mkdir -p /data
 export DISPLAY=:99 HOST=0.0.0.0 DASHBOARD_DB=/data/listings.db
+# One browser (Chrome) source at a time unless the host sets another value:
+# several Chrome trees at once hit the container's process limit.
+export BROWSER_CONCURRENCY="${BROWSER_CONCURRENCY:-1}"
 exec bun run start
