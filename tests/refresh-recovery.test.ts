@@ -1,5 +1,5 @@
 // Page recovery after the progress stream drops: read-only polling until the job
-// ends, with a 20-minute deadline that holds even while a request is stuck.
+// ends, with a 60-minute deadline that holds even while a request is stuck.
 import { describe, test, expect } from "bun:test";
 const { startRecovery } = require("../public/refresh-recovery.js");
 
@@ -28,7 +28,7 @@ function fakeTimers() {
 }
 const json = (body: unknown) => ({ ok: true, json: async () => body });
 const never = () => new Promise<never>(() => {});
-const LIMIT = 20 * 60 * 1000;
+const LIMIT = 60 * 60 * 1000;
 
 describe("refresh recovery", () => {
   test("polls GET /api/refresh/progress until the job ends, then calls onDone once; never POSTs", async () => {
@@ -67,7 +67,7 @@ describe("refresh recovery", () => {
     expect(done).toBe(true);
   });
 
-  test("gives up after 20 minutes and stops polling", async () => {
+  test("gives up after 60 minutes and stops polling", async () => {
     const clock = fakeTimers();
     let n = 0;
     let gaveUp = 0;
@@ -77,11 +77,29 @@ describe("refresh recovery", () => {
       onDone: () => { done = true; }, onGiveUp: () => { gaveUp++; },
       ...clock,
     });
-    for (let i = 0; i < 1000 && clock.pending(); i++) await clock.step();
+    for (let i = 0; i < 2000 && clock.pending(); i++) await clock.step();
     expect(gaveUp).toBe(1);
     expect(done).toBe(false);
     expect(clock.now()).toBe(LIMIT);
-    expect(n).toBe(239); // polls at 5 s .. 19 min 55 s; the deadline fires before the 20-minute poll
+    expect(n).toBe(719); // polls at 5 s .. 59 min 55 s; the deadline fires before the 60-minute poll
+    expect(clock.pending()).toBe(0);
+  });
+
+  test("a job that ends 25 minutes after the stream was lost is still followed to its end", async () => {
+    // Browser sources one at a time on the server: worst case about 25 minutes,
+    // and the stream may drop right at the start.
+    const clock = fakeTimers();
+    let done = 0;
+    let gaveUp = 0;
+    startRecovery({
+      fetchFn: async () => json({ inProgress: clock.now() < 25 * 60 * 1000 }),
+      onDone: () => { done++; }, onGiveUp: () => { gaveUp++; },
+      ...clock,
+    });
+    for (let i = 0; i < 2000 && clock.pending(); i++) await clock.step();
+    expect(done).toBe(1);
+    expect(gaveUp).toBe(0);
+    expect(clock.now()).toBe(25 * 60 * 1000);
     expect(clock.pending()).toBe(0);
   });
 

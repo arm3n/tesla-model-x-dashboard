@@ -12,7 +12,7 @@
   function startRecovery(opts) {
     var fetchFn = opts.fetchFn;
     var intervalMs = opts.intervalMs || 5000;
-    var limitMs = opts.limitMs || 20 * 60 * 1000;
+    var limitMs = opts.limitMs || 60 * 60 * 1000;
     var setT = opts.setTimeout || setTimeout;
     var clearT = opts.clearTimeout || clearTimeout;
     var AC = opts.AbortController || (typeof AbortController !== 'undefined' ? AbortController : null);
