@@ -1,4 +1,7 @@
 {
+  "LocalNetworkAccessIpAddressSpaceOverrides": ["127.0.0.1:3128=public"],
+  "LoopbackNetworkBlockedForUrls": ["*"],
+  "LocalNetworkBlockedForUrls": ["*"],
   "URLBlocklist": [
     "localhost",
     "127.0.0.1",

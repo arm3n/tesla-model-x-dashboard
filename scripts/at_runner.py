@@ -12,9 +12,12 @@ command per container life:
                      every frame was sent; "X 75" when busy
 
 The fetcher (autotrader-fetch.py) runs in its own process group with a minimal
-environment; Chrome goes through Squid (SCRAPER_PROXY, checked at start) and a
-managed Chrome policy blocks loopback, link-local and Docker DNS URLs (installed by
-docker/at-runner.sh, checked at start). A run ends on the fetcher's exit,
+environment; Chrome goes through Squid (SCRAPER_PROXY, checked at start). A managed
+Chrome policy (docker/at-runner-chrome-policy.json, installed by docker/at-runner.sh,
+checked at start) classes the proxy address as public and blocks every page request
+to loopback or local-network addresses (Local Network Access), and blocks
+navigations to the listed local hosts. The fetcher keeps its Chrome profile on the
+/profile volume (checked at start), so cookies carry over between runs. A run ends on the fetcher's exit,
 a lost client (EOF, any byte other than a heartbeat, no byte for 30 s, a write
 error) or the 490 s run limit. Then the whole process group is killed (<= 10 s),
 the pipes are drained (<= 5 s, only while the client is there), the per-run
@@ -60,6 +63,8 @@ PIPE_LIMIT = 4 * 1024 * 1024
 PROXY = "http://127.0.0.1:3128"
 POLICY_SRC = "/app/docker/at-runner-chrome-policy.json"
 POLICY_LIVE = "/etc/opt/chrome/policies/managed/at-runner.json"
+PROFILE = "/profile"
+PROFILE_DIR = PROFILE + "/chrome"
 EXIT_TIMEOUT = 7
 EXIT_BUSY = 75
 YEARS_RE = re.compile(r"\A\d{4}-\d{4}\Z")
@@ -86,9 +91,27 @@ def check_proxy():
         log(f"refusing to start: SCRAPER_PROXY must be {PROXY}")
         sys.exit(2)
     want = _policy(POLICY_SRC)
-    if want is None or _policy(POLICY_LIVE) != want:
-        log(f"refusing to start: Chrome policy {POLICY_LIVE} missing or not equal to {POLICY_SRC}")
+    live_dir = os.path.dirname(POLICY_LIVE)
+    try:
+        names = sorted(os.listdir(live_dir))
+    except OSError:
+        names = []
+    if want is None or names != [os.path.basename(POLICY_LIVE)] or _policy(POLICY_LIVE) != want:
+        log(f"refusing to start: {live_dir} must hold only {os.path.basename(POLICY_LIVE)}, equal to {POLICY_SRC}")
         sys.exit(2)
+    if not os.path.ismount(PROFILE) or not _writable(PROFILE):
+        log(f"refusing to start: {PROFILE} must be a writable mounted volume (the kept Chrome profile)")
+        sys.exit(2)
+
+
+def _writable(path):
+    try:
+        fd, name = tempfile.mkstemp(dir=path, prefix=".probe-")
+        os.close(fd)
+        os.unlink(name)
+        return True
+    except OSError:
+        return False
 
 
 def model_years():
@@ -110,7 +133,7 @@ def fetch_cmd(years):
     override = _test_env("AT_RUNNER_FETCH_CMD", "")
     if override:
         return json.loads(override)
-    return ["python", "-u", "/app/scripts/autotrader-fetch.py", "--years", years]
+    return ["python", "-u", "/app/scripts/autotrader-fetch.py", "--years", years, "--profile-dir", PROFILE_DIR]
 
 
 def child_env(run_dir):

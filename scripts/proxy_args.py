@@ -6,10 +6,11 @@ through it (host names are resolved by the proxy) and WebRTC may not use UDP
 outside the proxy. Unset (home, Windows): no arguments, behaviour unchanged.
 Any other value is ignored with one stderr line.
 
-Chrome still connects directly to localhost, loopback and link-local addresses.
-The NAS Autotrader runner blocks those with a Chrome policy instead
-(docker/at-runner-chrome-policy.json): --proxy-bypass-list=<-loopback> made
-Autotrader serve its block page (G9-AT-NAS rollout, 2026-12-09).
+Chrome still connects directly to localhost, loopback and link-local addresses
+(its implicit proxy bypass). The NAS Autotrader runner stops page requests to them
+with a Chrome policy instead (docker/at-runner-chrome-policy.json);
+--proxy-bypass-list=<-loopback> made Autotrader serve its block page
+(G9-AT-NAS rollout, 2026-12-09).
 """
 import json
 import os

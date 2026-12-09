@@ -18,6 +18,11 @@ honoured or a page without results while more are expected, 5 page data missing,
 failure sets the code; the last stderr line is "[Autotrader] FAILED: <reason>".
 Page markers already printed are kept by the caller.
 
+--profile-dir <path> (the NAS runner only): use that Chrome profile and keep it, so
+cookies carry over between runs like a normal browser's. Stale lock files from an
+earlier container and the caches are removed first. Without it (home, Railway) each
+run uses a new temporary profile, as before.
+
 --parse-file <path>: read a JSON file {"scripts": [...inline script texts...]}, print
 {records, pagination} and exit, without importing nodriver.
 """
@@ -46,6 +51,29 @@ def arg(argv, name, default=None):
         if i + 1 < len(argv):
             return argv[i + 1]
     return default
+
+
+PROFILE_STALE = ("SingletonLock", "SingletonSocket", "SingletonCookie")
+PROFILE_CACHES = ("Default/Cache", "Default/Code Cache", "Default/GPUCache", "GrShaderCache",
+                  "GraphiteDawnCache", "ShaderCache", "component_crx_cache")
+
+
+def prepare_profile(path):
+    """Create the kept profile folder, drop Chrome's single-instance locks (a run is
+    one Chrome at a time and the container's host name changes on re-create, which
+    would otherwise make Chrome refuse the profile) and its caches; cookies and site
+    storage stay."""
+    import os
+    import shutil
+    os.makedirs(path, exist_ok=True)
+    for name in PROFILE_STALE:
+        try:
+            os.unlink(os.path.join(path, name))
+        except FileNotFoundError:
+            pass
+    for rel in PROFILE_CACHES:
+        shutil.rmtree(os.path.join(path, rel), ignore_errors=True)
+    return path
 
 
 def parse_years(argv, default=(2023, 2027)):
@@ -460,12 +488,15 @@ async def main(argv):
     print("[Autotrader] Launching undetected Chrome...", file=sys.stderr)
     held = []
 
+    profile = arg(argv, "--profile-dir")
+    kw = {"user_data_dir": prepare_profile(profile)} if profile else {}
+
     async def go():
         # One deadline covers Chrome startup and the page loop.
         if "--minimized" in argv:
-            held.append(await uc.start(headless=False, browser_args=MINIMIZED_ARGS + proxy_args()))
+            held.append(await uc.start(headless=False, browser_args=MINIMIZED_ARGS + proxy_args(), **kw))
         else:
-            held.append(await uc.start(headless=False, browser_args=proxy_args()))
+            held.append(await uc.start(headless=False, browser_args=proxy_args(), **kw))
         return await run(held[0], uc.cdp, years, max_pages)
 
     try:
