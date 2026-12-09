@@ -480,6 +480,25 @@ async def run(browser, cdp, years, max_pages):
     return FAIL["code"]
 
 
+async def close_browser(b, close_cmd, timeout=6.0):
+    """Ask Chrome to close and wait for it to exit, so it writes its cookies to the kept
+    profile (it saves them only every 30 s otherwise, and the runner kills whatever is
+    left as soon as this script exits). True when it exited in time."""
+    proc = getattr(b, "_process", None)
+    if proc is None:
+        return False
+    deadline = asyncio.get_running_loop().time() + timeout
+    try:
+        await asyncio.wait_for(b.connection.send(close_cmd), timeout=timeout / 2)
+    except Exception:
+        pass  # Chrome often drops the connection before it answers
+    while proc.returncode is None:
+        if asyncio.get_running_loop().time() >= deadline:
+            return False
+        await asyncio.sleep(0.05)
+    return True
+
+
 async def main(argv):
     import nodriver as uc
     years = parse_years(argv)
@@ -512,6 +531,9 @@ async def main(argv):
         except Exception:
             pass
         for b in started:
+            # A kept profile needs a clean close; a temporary one is thrown away.
+            if profile and await close_browser(b, uc.cdp.browser.close()):
+                continue
             try:
                 b.stop()
             except Exception:

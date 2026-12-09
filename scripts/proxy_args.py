@@ -9,8 +9,8 @@ Any other value is ignored with one stderr line.
 Chrome still connects directly to localhost, loopback and link-local addresses
 (its implicit proxy bypass). The NAS Autotrader runner stops page requests to them
 with a Chrome policy instead (docker/at-runner-chrome-policy.json);
---proxy-bypass-list=<-loopback> made Autotrader serve its block page
-(G9-AT-NAS rollout, 2026-12-09).
+--proxy-bypass-list=<-loopback> is not used: every Autotrader load with it got the
+block page (4 of 4, cause not isolated; G9-AT-NAS rollout, 2026-12-09).
 """
 import json
 import os

@@ -49,6 +49,8 @@ RUN sed -i 's/\r$//' docker/start.sh docker/at-runner.sh && chmod +x docker/star
 # On Railway that folder does not exist, so Chrome there has no managed policy.
 RUN rm -rf /etc/opt/chrome/policies/managed && mkdir -p /etc/opt/chrome/policies \
  && ln -s /tmp/chrome-policy /etc/opt/chrome/policies/managed
+# Mount point for the runner's kept Chrome profile (the NAS container's root is read-only).
+RUN mkdir -p /profile
 
 # start.sh runs as PID 1 and ends with `exec tini -- bun run start`, so PID 1's
 # environment no longer holds TS_AUTHKEY once the dashboard runs.

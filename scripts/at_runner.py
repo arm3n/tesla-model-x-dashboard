@@ -15,8 +15,9 @@ The fetcher (autotrader-fetch.py) runs in its own process group with a minimal
 environment; Chrome goes through Squid (SCRAPER_PROXY, checked at start). A managed
 Chrome policy (docker/at-runner-chrome-policy.json, installed by docker/at-runner.sh,
 checked at start) classes the proxy address as public and blocks every page request
-to loopback or local-network addresses (Local Network Access), and blocks
-navigations to the listed local hosts. The fetcher keeps its Chrome profile on the
+to loopback or local-network addresses (Local Network Access; Chrome may still open
+the TCP connection first, but sends no request), and blocks plain-http navigations
+and the listed local hosts. The fetcher keeps its Chrome profile on the
 /profile volume (checked at start), so cookies carry over between runs. A run ends on the fetcher's exit,
 a lost client (EOF, any byte other than a heartbeat, no byte for 30 s, a write
 error) or the 490 s run limit. Then the whole process group is killed (<= 10 s),
