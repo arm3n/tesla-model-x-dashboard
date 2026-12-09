@@ -12,8 +12,9 @@ command per container life:
                      every frame was sent; "X 75" when busy
 
 The fetcher (autotrader-fetch.py) runs in its own process group with a minimal
-environment; Chrome goes through Squid (SCRAPER_PROXY plus
-AT_RUNNER_BYPASS_LOOPBACK, checked at start). A run ends on the fetcher's exit,
+environment; Chrome goes through Squid (SCRAPER_PROXY, checked at start) and a
+managed Chrome policy blocks loopback, link-local and Docker DNS URLs (installed by
+docker/at-runner.sh, checked at start). A run ends on the fetcher's exit,
 a lost client (EOF, any byte other than a heartbeat, no byte for 30 s, a write
 error) or the 490 s run limit. Then the whole process group is killed (<= 10 s),
 the pipes are drained (<= 5 s, only while the client is there), the per-run
@@ -57,6 +58,8 @@ FLUSH_S = 5.0
 DISCARD_S = 2.0
 PIPE_LIMIT = 4 * 1024 * 1024
 PROXY = "http://127.0.0.1:3128"
+POLICY_SRC = "/app/docker/at-runner-chrome-policy.json"
+POLICY_LIVE = "/etc/opt/chrome/policies/managed/at-runner.json"
 EXIT_TIMEOUT = 7
 EXIT_BUSY = 75
 YEARS_RE = re.compile(r"\A\d{4}-\d{4}\Z")
@@ -66,12 +69,25 @@ def log(msg):
     print(f"{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} at_runner: {msg}", flush=True)
 
 
+def _policy(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            value = json.load(f)
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) and value.get("URLBlocklist") else None
+
+
 def check_proxy():
-    """Chrome must go through Squid: refuse to start without the exact settings."""
+    """Chrome must go through Squid with the loopback policy: refuse to start otherwise."""
     if TEST:
         return
-    if os.environ.get("SCRAPER_PROXY") != PROXY or os.environ.get("AT_RUNNER_BYPASS_LOOPBACK") != "1":
-        log(f"refusing to start: SCRAPER_PROXY must be {PROXY} and AT_RUNNER_BYPASS_LOOPBACK=1")
+    if os.environ.get("SCRAPER_PROXY") != PROXY:
+        log(f"refusing to start: SCRAPER_PROXY must be {PROXY}")
+        sys.exit(2)
+    want = _policy(POLICY_SRC)
+    if want is None or _policy(POLICY_LIVE) != want:
+        log(f"refusing to start: Chrome policy {POLICY_LIVE} missing or not equal to {POLICY_SRC}")
         sys.exit(2)
 
 
@@ -106,7 +122,7 @@ def child_env(run_dir):
         "XDG_CACHE_HOME": os.path.join(run_dir, "cache"),
         "XDG_CONFIG_HOME": os.path.join(run_dir, "config"),
     }
-    for name in ("SCRAPER_PROXY", "AT_RUNNER_BYPASS_LOOPBACK", "TZ"):
+    for name in ("SCRAPER_PROXY", "TZ"):
         if os.environ.get(name):
             env[name] = os.environ[name]
     return env
