@@ -11,6 +11,20 @@ const __dir =
 
 const PROJECT_ROOT = resolve(__dir, "../..");
 const FETCH_SCRIPT = resolve(PROJECT_ROOT, "scripts/autotrader-fetch.py");
+const REMOTE_SCRIPT = resolve(PROJECT_ROOT, "scripts/remote-run.py");
+
+/**
+ * The default fetcher command. AUTOTRADER_REMOTE=nas (hosted server) runs the
+ * fetch on the home NAS runner through scripts/remote-run.py, which relays the
+ * fetcher's own stdout, stderr and exit code; any other non-empty value is
+ * reported and ignored.
+ */
+export function defaultAutotraderCmd(env: Record<string, string | undefined> = process.env): string[] {
+  const mode = env.AUTOTRADER_REMOTE ?? "";
+  if (mode === "nas") return ["python", REMOTE_SCRIPT];
+  if (mode !== "") console.warn(`[Autotrader] AUTOTRADER_REMOTE=${JSON.stringify(mode.slice(0, 40))} not recognised; running locally`);
+  return ["python", FETCH_SCRIPT];
+}
 
 const VIN_RE = /^(7SAX|5YJX)[A-HJ-NPR-Z0-9]{13}$/;
 const ACCIDENT = new Set(["clean", "accident", "unknown"]);
@@ -65,7 +79,7 @@ export async function scrapeAutotrader(
   onPartialResults?: (batch: RawListing[]) => void,
   deps: Partial<AutotraderDeps> = {},
 ): Promise<RawListing[]> {
-  const d: AutotraderDeps = { cmd: ["python", FETCH_SCRIPT], timeoutMs: 500_000, ...deps };
+  const d: AutotraderDeps = { cmd: deps.cmd ?? defaultAutotraderCmd(), timeoutMs: 500_000, ...deps };
   const msg = "[Autotrader] Launching Python scraper (nodriver)...";
   console.log(msg);
   onProgress?.(msg);

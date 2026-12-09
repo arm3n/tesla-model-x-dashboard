@@ -44,7 +44,7 @@ WORKDIR /app
 COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile --production
 COPY . .
-RUN sed -i 's/\r$//' docker/start.sh && chmod +x docker/start.sh
+RUN sed -i 's/\r$//' docker/start.sh docker/at-runner.sh && chmod +x docker/start.sh docker/at-runner.sh
 
 # start.sh runs as PID 1 and ends with `exec tini -- bun run start`, so PID 1's
 # environment no longer holds TS_AUTHKEY once the dashboard runs.
