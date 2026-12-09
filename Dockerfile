@@ -22,7 +22,7 @@ RUN . /etc/os-release \
  && apt-get update \
  && apt-get install -y --no-install-recommends tailscale socat \
  && rm -rf /var/lib/apt/lists/* \
- && tailscale version && socat -V | head -2
+ && tailscale version && tailscaled --version && socat -V | head -2
 
 # Node.js (runs the TypeScript runner natively; needs 22.18+), checked against its published SHA-256
 ARG NODE_VERSION=22.23.5
@@ -46,5 +46,6 @@ RUN bun install --frozen-lockfile --production
 COPY . .
 RUN sed -i 's/\r$//' docker/start.sh && chmod +x docker/start.sh
 
-ENTRYPOINT ["/usr/bin/tini", "--"]
+# start.sh runs as PID 1 and ends with `exec tini -- bun run start`, so PID 1's
+# environment no longer holds TS_AUTHKEY once the dashboard runs.
 CMD ["/app/docker/start.sh"]
