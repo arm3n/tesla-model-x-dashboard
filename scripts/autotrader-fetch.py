@@ -28,6 +28,10 @@ import random
 import re
 import sys
 
+import os as _os
+sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))  # proxy_args.py sits beside this script (also under python -I)
+from proxy_args import proxy_args  # noqa: E402
+
 PAGE_SIZE = 25
 POLLS = 25            # page-data polls per page, 1 s apart
 MINIMIZED_ARGS = ["--start-minimized", "--window-position=-32000,-32000", "--window-size=1366,900"]
@@ -459,9 +463,9 @@ async def main(argv):
     async def go():
         # One deadline covers Chrome startup and the page loop.
         if "--minimized" in argv:
-            held.append(await uc.start(headless=False, browser_args=MINIMIZED_ARGS))
+            held.append(await uc.start(headless=False, browser_args=MINIMIZED_ARGS + proxy_args()))
         else:
-            held.append(await uc.start(headless=False))
+            held.append(await uc.start(headless=False, browser_args=proxy_args()))
         return await run(held[0], uc.cdp, years, max_pages)
 
     try:

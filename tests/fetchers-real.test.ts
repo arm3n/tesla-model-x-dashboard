@@ -845,7 +845,8 @@ describe("autotrader-fetch.py", () => {
       '[harness] start headless=False args=["--start-minimized", "--window-position=-32000,-32000", "--window-size=1366,900"]',
     ]);
     const b = await run("autotrader", { total: 25, pages: [{ ids: ids(0, 25) }] });
-    expect(starts(b)).toEqual(["[harness] start headless=False args=null"]);
+    // Plain run passes proxy_args(), which is [] without SCRAPER_PROXY; nodriver's Config treats [] like None.
+    expect(starts(b)).toEqual(["[harness] start headless=False args=[]"]);
   });
 
   test("a crash at start: exit 1 with the message", async () => {
