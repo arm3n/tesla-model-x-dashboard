@@ -17,6 +17,10 @@ import nodriver as uc
 import asyncio
 import json
 import sys
+
+import os as _os
+sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))  # proxy_args.py sits beside this script (also under python -I)
+from proxy_args import proxy_args  # noqa: E402
 import random
 
 # JS function expression, called with the target VIN, that reads the page
@@ -198,7 +202,7 @@ async def main():
         sys.exit(1)
 
     print(f"[Edmunds VDP] Launching browser for {len(pairs)} VIN(s)...", file=sys.stderr)
-    browser = await uc.start(headless=False)
+    browser = await uc.start(headless=False, browser_args=proxy_args())
     try:
         results = []
         for i, (vin, year) in enumerate(pairs):

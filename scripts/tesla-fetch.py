@@ -17,6 +17,10 @@ import asyncio
 import json
 import sys
 
+import os as _os
+sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))  # proxy_args.py sits beside this script (also under python -I)
+from proxy_args import proxy_args  # noqa: E402
+
 
 def parse_years(argv, default=(2023, 2027)):
     """Model-year range from `--years MIN-MAX` (the TS wrapper passes it)."""
@@ -105,7 +109,7 @@ async def fetch_api_page(page, offset, count=50):
 
 async def main():
     print("[Tesla] Launching undetected Chrome...", file=sys.stderr)
-    browser = await uc.start(headless=False)
+    browser = await uc.start(headless=False, browser_args=proxy_args())
     try:
         return await _run(browser)
     finally:

@@ -18,6 +18,10 @@ import nodriver as uc
 import asyncio
 import json
 import sys
+
+import os as _os
+sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))  # proxy_args.py sits beside this script (also under python -I)
+from proxy_args import proxy_args  # noqa: E402
 import random
 import re
 
@@ -385,7 +389,7 @@ async def log_page_diag(page, page_num, items, new_vins, waiting, before_scroll=
 
 async def main():
     print("[Cars.com] Launching undetected Chrome...", file=sys.stderr)
-    browser = await uc.start(headless=False)
+    browser = await uc.start(headless=False, browser_args=proxy_args())
     try:
         return await _run(browser)
     finally:
