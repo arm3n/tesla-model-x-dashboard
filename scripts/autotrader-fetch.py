@@ -489,7 +489,8 @@ async def close_browser(b, close_cmd, timeout=6.0):
         return False
     deadline = asyncio.get_running_loop().time() + timeout
     try:
-        await asyncio.wait_for(b.connection.send(close_cmd), timeout=timeout / 2)
+        # in nodriver the Browser itself is the connection
+        await asyncio.wait_for(b.send(close_cmd), timeout=timeout / 2)
     except Exception:
         pass  # Chrome often drops the connection before it answers
     while proc.returncode is None:

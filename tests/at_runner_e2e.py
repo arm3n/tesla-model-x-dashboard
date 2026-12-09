@@ -883,14 +883,14 @@ def listen(addr, handler):
 def direct(c):
     # every loopback address lands here: an HTTP line is a request that got out, anything else only a TCP connection
     try:
+        if c.recv(2, socket.MSG_PEEK) == bytes([0x16, 0x03]):  # Chrome upgrades an http image on an https page to https
+            tls_hello.append(1)
+            c = tls.wrap_socket(c, server_side=True)  # complete it, to see whether a request follows
         data = c.recv(4096)
     except OSError:  # reset, or idle for 3 s
         data = b""
     if not data:
         tcp_only.append(1)
-        return
-    if data[:2] == b"":  # a TLS greeting (Chrome upgrades an http image on an https page to https): no request in it
-        tls_hello.append(1)
         return
     direct_hits.append(data.split(b"\r\n")[0].decode(errors="replace"))
     c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
@@ -981,7 +981,7 @@ def run_chrome_script(name, script, *args, timeout=120):
     return json.loads(last[-1]) if last else None
 
 
-@case("q browser boundary (real Chrome via nodriver, public https page): with the runner's policy Chrome denies loopback and local access and sends no HTTP request to loopback by img, fetch, iframe, WebSocket, redirect or http navigation, while the page's own proxied loads work; same override with access allowed instead of denied, they go out (the redirect only as a TLS greeting)")
+@case("q browser boundary (real Chrome via nodriver, public https page): with the runner's policy Chrome denies loopback and local access and sends no HTTP request to loopback by img, fetch, iframe, WebSocket, redirect or http navigation, while the page's own proxied loads work; same override with access allowed instead of denied, they all go out")
 def _():
     script = write("boundary.py", BOUNDARY_JS)
     cert, key = os.path.join(WORK, "t.crt"), os.path.join(WORK, "t.key")
@@ -1014,7 +1014,7 @@ def _():
             check(want in proxied, f"runner: {want} not loaded through the proxy: {run['proxy']}")
         sent = " ".join(ctl["direct"])
         for want in ("/img-ip ", "/img-name ", "/img-ip2 ", "/img-dns ", "/frame2 ", "/frame-name ", "/fetch-ip ",
-                     "/fetch-ip2 ", "/ws ", "/ws2 ", "/nav-ip ", "/nav2 ", "/nav-any "):
+                     "/fetch-ip2 ", "/ws ", "/ws2 ", "/redirected ", "/nav-ip ", "/nav2 ", "/nav-any "):
             check(want in sent, f"control: {want.strip()} not sent: {ctl['direct']}")
         check(ctl["out"]["perm"].get("loopback-network") == "granted", f"control permissions {ctl['out']['perm']}")
         # without the two denials Chrome would ask: the runner's "denied" comes from them
@@ -1055,9 +1055,19 @@ async def short_run(browser, cdp, years, max_pages):  # a blocked run: one page,
     return 2
 
 atf.run = short_run
+closes = []
+real_close = atf.close_browser
+
+async def timed_close(*a):
+    t0 = asyncio.get_running_loop().time()
+    ok = await real_close(*a)
+    closes.append([ok, round(asyncio.get_running_loop().time() - t0, 2)])
+    return ok
+
+atf.close_browser = timed_close
 threading.Thread(target=serve_proxy, daemon=True).start()
 code = asyncio.run(atf.main(["x", "--profile-dir", sys.argv[1]]))  # the fetcher's own start and shutdown
-print(json.dumps({"cookies": cookies, "code": code}), flush=True)
+print(json.dumps({"cookies": cookies, "code": code, "closes": closes}), flush=True)
 """
 
 
@@ -1095,6 +1105,8 @@ def _():
         check(last, f"{label}: no result: {text[-600:]}")
         out = json.loads(last[-1])
         check(out["code"] == 2, f"{label}: exit code {out['code']}")
+        print(f"  {label}: clean close {out['closes']}", flush=True)
+        check(out["closes"] and all(ok and t < 3 for ok, t in out["closes"]), f"{label}: Chrome did not close cleanly: {out['closes']}")
         return out["cookies"]
 
     try:
