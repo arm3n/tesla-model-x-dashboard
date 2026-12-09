@@ -1019,7 +1019,10 @@ async def main():
     path = sys.argv[1]
     await once(path)
     # what an earlier container leaves behind: a lock naming another host, and caches
-    os.symlink("other-container-123", os.path.join(path, "SingletonLock"))
+    lock = os.path.join(path, "SingletonLock")
+    if os.path.lexists(lock):
+        os.unlink(lock)  # Chrome's own lock from the first run (it is left behind when Chrome is stopped)
+    os.symlink("other-container-123", lock)
     os.makedirs(os.path.join(path, "Default", "Cache", "x"), exist_ok=True)
     await once(path)
     print(json.dumps({"cookies": lines, "lock": os.path.lexists(os.path.join(path, "SingletonLock")),
