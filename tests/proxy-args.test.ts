@@ -8,10 +8,12 @@ import { join, resolve } from "path";
 const SCRIPTS = resolve(import.meta.dir, "../scripts");
 const HELPER = join(SCRIPTS, "proxy_args.py");
 
-function run(value: string | undefined) {
+function run(value: string | undefined, bypass?: string) {
   const env: Record<string, string> = { ...process.env } as Record<string, string>;
   delete env.SCRAPER_PROXY;
+  delete env.AT_RUNNER_BYPASS_LOOPBACK;
   if (value !== undefined) env.SCRAPER_PROXY = value;
+  if (bypass !== undefined) env.AT_RUNNER_BYPASS_LOOPBACK = bypass;
   const p = Bun.spawnSync(["python", "-I", HELPER], { env, stdout: "pipe", stderr: "pipe" });
   return { code: p.exitCode, args: JSON.parse(p.stdout.toString()) as string[], err: p.stderr.toString() };
 }
@@ -33,6 +35,17 @@ describe("proxy_args.py", () => {
       "--webrtc-ip-handling-policy=disable_non_proxied_udp",
     ]);
     expect(r.err).toBe("");
+  });
+
+  test("NAS runner (AT_RUNNER_BYPASS_LOOPBACK=1): adds <-loopback> so loopback and link-local go through the proxy too", () => {
+    expect(run("http://127.0.0.1:3128", "1").args).toEqual([
+      "--proxy-server=http://127.0.0.1:3128",
+      "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+      "--proxy-bypass-list=<-loopback>",
+    ]);
+    for (const b of ["0", "true", ""]) expect(run("http://127.0.0.1:3128", b).args).toHaveLength(2);
+    // no valid proxy: still no arguments at all
+    for (const v of [undefined, "", "http://10.0.0.5:3128"]) expect(run(v, "1").args).toEqual([]);
   });
 
   test("anything else is ignored with one line", () => {

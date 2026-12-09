@@ -337,9 +337,9 @@ SNAPSHOT_JS = r"""
   const stale = !!window.__at_prev;
   const html = document.documentElement ? document.documentElement.outerHTML : "";
   const text = (document.body && document.body.innerText) || "";
-  const MARKERS = ["captcha-delivery.com", "px-captcha", "_pxCaptcha", "_cf_chl_opt", "cf-chl-widget", "challenges.cloudflare.com"];
+  const MARKERS = ["captcha-delivery.com", "px-captcha", "_pxCaptcha", "_cf_chl_opt", "cf-chl-widget", "challenges.cloudflare.com", "/akamai-block/"];
   const hits = MARKERS.filter(m => html.includes(m));
-  const DENY = /access denied|you don.t have permission to access|press (?:&|and) hold|verify you are (?:a )?human|just a moment(?:\.\.\.|…)|pardon our interruption|attention required/i;
+  const DENY = /access denied|you don.t have permission to access|press (?:&|and) hold|verify you are (?:a )?human|just a moment(?:\.\.\.|…)|pardon our interruption|attention required|page unavailable|site is currently unavailable/i;
   if (DENY.test(text) || DENY.test(document.title || "")) hits.push("denial-text");
   const scripts = stale ? [] : Array.from(document.scripts).filter(s => !s.src).map(s => s.textContent || "");
   return JSON.stringify({ stale, title: document.title || "", challenge_hits: hits, scripts });
