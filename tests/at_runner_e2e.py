@@ -694,19 +694,30 @@ def _():
         stop(r)
 
 
-@case("n start guard: SCRAPER_PROXY missing or different, or the Chrome policy missing, empty or different -> exit 2; exact proxy and policy start")
+@case("n start guard: SCRAPER_PROXY missing or different, the Chrome policy missing, empty, different or not alone, or /profile not writable -> exit 2; exact proxy, policy and a writable /profile start")
 def _():
     base = {"PATH": os.environ["PATH"], "HOME": "/root"}
     good = {"SCRAPER_PROXY": "http://127.0.0.1:3128"}
     policy = open(POLICY_SRC).read()
+    check(os.path.ismount("/profile"), "the harness must mount /profile")
+
+    def refused(extra, body, label, extra_file=None):
+        set_policy(body, extra_file)
+        res = subprocess.run([sys.executable, RUNNER], env=dict(base, **extra), capture_output=True, text=True, timeout=30)
+        check(res.returncode == 2 and "refusing to start" in res.stdout, f"{label}: {res.returncode} {res.stdout[-200:]}")
+
     try:
         for extra, body in (({}, policy), ({"SCRAPER_PROXY": "http://127.0.0.1:3129"}, policy),
                             ({"SCRAPER_PROXY": "http://127.0.0.1:3128/"}, policy),
                             (good, None), (good, ""), (good, "{}"), (good, '{"URLBlocklist": ["localhost"]}')):
-            set_policy(body)
-            res = subprocess.run([sys.executable, RUNNER], env=dict(base, **extra), capture_output=True, text=True, timeout=30)
-            check(res.returncode == 2 and "refusing to start" in res.stdout, f"{extra} policy={body!r:.40}: {res.returncode} {res.stdout[-200:]}")
-        # the exact proxy and policy pass the guard and read the years from model-years.ts; port 3129 is free here
+            refused(extra, body, f"{extra} policy={body!r:.40}")
+        refused(good, policy, "second policy file", extra_file="zz-override.json")
+        os.chmod("/profile", 0o555)
+        try:
+            refused(good, policy, "read-only /profile")
+        finally:
+            os.chmod("/profile", 0o1777)
+        # the exact proxy, policy and a writable /profile pass the guard and read the years from model-years.ts
         set_policy(policy)
         p = subprocess.Popen([sys.executable, "-u", RUNNER], env=dict(base, **good),
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -843,7 +854,7 @@ def _():
 
 
 BOUNDARY_JS = r"""
-import asyncio, json, os, socket, sys, threading, time
+import asyncio, importlib.util, json, os, socket, sys, threading, time
 sys.path.insert(0, "/app/scripts")
 from proxy_args import proxy_args
 import nodriver as uc
@@ -866,18 +877,21 @@ def serve_direct():
             c.close()
 
 PAGE = b'''<html><head><title>boundary</title></head><body>
+<img src="http://test.example/ok-img"><script src="http://test.example/ok-js"></script>
 <img src="http://127.0.0.1:8081/img-ip"><img src="http://localhost:8081/img-name"><img src="http://127.0.0.2:8081/img-ip2">
-<img src="http://169.254.169.254/img-ll">
-<iframe src="http://127.0.0.1:8081/frame"></iframe>
+<img src="http://127.0.0.11:8081/img-dns"><img src="http://0.0.0.0:8081/img-any">
+<iframe src="http://127.0.0.2:8081/frame2"></iframe><iframe src="http://localhost:8081/frame-name"></iframe>
 <script>
 fetch("http://127.0.0.1:8081/fetch-ip").catch(()=>{});
-try { new WebSocket("ws://127.0.0.1:8081/ws"); } catch (e) {}
-var r = new Image(); r.src = "http://test.example/redir";  // no-cors: the redirect is followed
-setTimeout(()=>{ location.href = "http://127.0.0.1:8081/nav"; }, 2500);
+fetch("http://127.0.0.2:8081/fetch-ip2", {method: "POST", body: "x"}).catch(()=>{});
+fetch("http://test.example/ok-fetch").catch(()=>{});
+try { new WebSocket("ws://127.0.0.1:8081/ws"); new WebSocket("ws://127.0.0.2:8081/ws2"); } catch (e) {}
+var r = new Image(); r.src = "http://test.example/redir";  // the proxy answers 302 to loopback
+setTimeout(()=>{ location.href = "http://127.0.0.2:8081/nav2"; }, 2500);
 </script></body></html>'''
 
 def serve_proxy():
-    # stands in for Squid: serves the public test page and a redirect to loopback
+    # stands in for Squid: serves the public test page, its resources and a redirect to loopback
     s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind(("127.0.0.1", 3128)); s.listen(50)
     while True:
@@ -886,9 +900,11 @@ def serve_proxy():
             line = first_line(c)
             proxy_lines.append(line)
             if "test.example/redir" in line:
-                c.sendall(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:8081/redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                c.sendall(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.2:8081/redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             elif "test.example/page" in line:
                 c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(PAGE) + PAGE)
+            elif "test.example/ok-" in line:
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
             else:
                 c.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
         finally:
@@ -898,14 +914,13 @@ async def main():
     threading.Thread(target=serve_direct, daemon=True).start()
     threading.Thread(target=serve_proxy, daemon=True).start()
     time.sleep(0.3)
-    extra = json.loads(os.environ.get("BOUNDARY_EXTRA", "[]"))
-    b = await uc.start(headless=False, browser_args=proxy_args() + extra)
+    b = await uc.start(headless=False, browser_args=proxy_args())
     try:
         tab = await b.get("http://test.example/page")  # a public page, as Autotrader is
         await asyncio.sleep(7)
     finally:
         b.stop()
-    print(json.dumps({"direct": direct_hits, "proxy": proxy_lines, "args": proxy_args() + extra}))
+    print(json.dumps({"direct": direct_hits, "proxy": proxy_lines, "args": proxy_args()}))
 
 asyncio.run(main())
 """
@@ -914,20 +929,28 @@ POLICY_DIR = "/tmp/chrome-policy"
 POLICY_SRC = f"{APP}/docker/at-runner-chrome-policy.json"
 
 
-def set_policy(body):
+def set_policy(body, extra=None):
     """Install (body = text) or remove (None) the runner's Chrome policy, as docker/at-runner.sh does."""
     shutil.rmtree(POLICY_DIR, ignore_errors=True)
     if body is not None:
         os.makedirs(POLICY_DIR)
         with open(os.path.join(POLICY_DIR, "at-runner.json"), "w") as f:
             f.write(body)
+        if extra:
+            with open(os.path.join(POLICY_DIR, extra), "w") as f:
+                f.write("{}")
 
 
-# Test-only switch for Chrome's local-network-access checks, to show what the policy alone blocks.
-NO_LNA = ["--disable-features=LocalNetworkAccessChecks,PrivateNetworkAccessRespectPreflightResults,BlockInsecurePrivateNetworkRequests"]
+def run_chrome_script(name, script, env_extra, timeout=90):
+    env = dict(os.environ, DISPLAY=":97", SCRAPER_PROXY="http://127.0.0.1:3128",
+               TMPDIR=WORK, XDG_CACHE_HOME=WORK, XDG_CONFIG_HOME=WORK, **env_extra)
+    res = subprocess.run([sys.executable, "-u", script], env=env, capture_output=True, text=True, timeout=timeout, cwd=WORK)
+    last = [l for l in res.stdout.splitlines() if l.startswith("{")]
+    check(last, f"{name}: no result: {res.stdout[-300:]} {res.stderr[-500:]}")
+    return json.loads(last[-1]) if last else None
 
 
-@case("q browser boundary (real Chrome via nodriver): from a public page the runner's policy stops loopback iframes, WebSockets and navigations; simple subresource loads (img, fetch, redirected img) still connect directly (residual R2); without the policy all of them do")
+@case("q browser boundary (real Chrome via nodriver): with the runner's policy a public page reaches no loopback address directly (img, fetch GET/POST, iframe, WebSocket, redirect, navigation; 127.0.0.1, 127.0.0.2, 127.0.0.11, 0.0.0.0, localhost) and its own proxied loads still work; without the policy all go direct")
 def _():
     script = write("boundary.py", BOUNDARY_JS)
     xvfb = subprocess.Popen(["Xvfb", ":97", "-screen", "0", "1280x800x24", "-nolisten", "tcp"],
@@ -936,32 +959,108 @@ def _():
     try:
         time.sleep(1.5)
         results = {}
-        for name, body, extra in (("runner", policy, []), ("policy-only", policy, NO_LNA), ("control", None, NO_LNA)):
+        for name, body in (("runner", policy), ("control", None)):
             set_policy(body)
-            env = dict(os.environ, DISPLAY=":97", SCRAPER_PROXY="http://127.0.0.1:3128", BOUNDARY_EXTRA=json.dumps(extra),
-                       TMPDIR=WORK, XDG_CACHE_HOME=WORK, XDG_CONFIG_HOME=WORK)
-            res = subprocess.run([sys.executable, "-u", script], env=env, capture_output=True, text=True, timeout=90, cwd=WORK)
-            last = [l for l in res.stdout.splitlines() if l.startswith("{")]
-            check(last, f"{name}: no result: {res.stdout[-300:]} {res.stderr[-500:]}")
-            results[name] = json.loads(last[-1]) if last else {"direct": ["?"], "proxy": [], "args": []}
-            print(f"  {name}: direct {results[name]['direct']}", flush=True)
-        for name in ("runner", "policy-only", "control"):
-            check(any("test.example/page" in l for l in results[name]["proxy"]), f"{name}: page not loaded via the proxy")
-        check(not any("--proxy-bypass-list" in a for a in results["runner"]["args"]), f"runner args {results['runner']['args']}")
-        # R2: Chrome connects directly to loopback for simple subresources; the policy blocks frames, WebSockets
-        # and navigations. Pin both sides so a change in Chrome's behaviour shows up here.
-        r2 = {"/img-ip ", "/img-name", "/img-ip2", "/fetch-ip", "/redirected"}
-        for name in ("runner", "policy-only"):
-            got = " ".join(results[name]["direct"])
-            for blocked in ("/frame", "/ws", "/nav"):
-                check(blocked not in got, f"{name}: {blocked} went direct: {results[name]['direct']}")
-            extra = [l for l in results[name]["direct"] if not any(k in l + " " for k in r2)]
-            check(not extra, f"{name}: unexpected direct hits {extra}")
-        ctl = " ".join(results["control"]["direct"])
-        for want in ("/img-ip ", "/img-name", "/frame", "/ws", "/nav"):
-            check(want in ctl, f"control: {want.strip()} not seen directly: {results['control']['direct']}")
+            results[name] = run_chrome_script(name, script, {}) or {"direct": ["?"], "proxy": [], "args": []}
+            print(f"  {name}: direct {[l.split()[1] for l in results[name]['direct'] if ' ' in l]}", flush=True)
+        run, ctl = results["runner"], results["control"]
+        check(not any("--proxy-bypass-list" in a for a in run["args"]), f"runner args {run['args']}")
+        check(run["direct"] == [], f"runner: direct hits {run['direct']}")
+        proxied = " ".join(run["proxy"])
+        for want in ("test.example/page", "test.example/ok-img", "test.example/ok-js", "test.example/ok-fetch", "test.example/redir"):
+            check(want in proxied, f"runner: {want} not loaded through the proxy: {run['proxy']}")
+        got = " ".join(ctl["direct"])
+        for want in ("/img-ip ", "/img-name", "/img-ip2", "/img-dns", "/img-any", "/frame2", "/frame-name", "/fetch-ip ",
+                     "/fetch-ip2", "/ws ", "/ws2", "/redirected", "/nav2"):
+            check(want in got + " ", f"control: {want.strip()} not seen directly: {ctl['direct']}")
     finally:
         set_policy(None)
+        xvfb.terminate()
+        xvfb.wait()
+
+
+PROFILE_JS = r"""
+import asyncio, importlib.util, json, os, socket, sys, threading, time
+sys.path.insert(0, "/app/scripts")
+from proxy_args import proxy_args
+spec = importlib.util.spec_from_file_location("atf", "/app/scripts/autotrader-fetch.py")
+atf = importlib.util.module_from_spec(spec); spec.loader.exec_module(atf)
+import nodriver as uc
+
+lines = []
+def serve_proxy():
+    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", 3128)); s.listen(50)
+    while True:
+        c, _ = s.accept()
+        try:
+            req = c.recv(8192).decode(errors="replace")
+            if "test.example/page" in req.split("\r\n")[0]:
+                lines.append([h for h in req.split("\r\n") if h.lower().startswith("cookie:")])
+                body = b"<html><body>ok</body></html>"
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: kept=1; Max-Age=86400; Path=/\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(body) + body)
+            else:
+                c.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        finally:
+            c.close()
+
+async def once(path):
+    b = await uc.start(headless=False, browser_args=proxy_args(), user_data_dir=atf.prepare_profile(path))
+    try:
+        await b.get("http://test.example/page")
+        await asyncio.sleep(3)
+    finally:
+        b.stop()
+        await asyncio.sleep(2)
+
+async def main():
+    threading.Thread(target=serve_proxy, daemon=True).start()
+    time.sleep(0.3)
+    path = sys.argv[1]
+    await once(path)
+    # what an earlier container leaves behind: a lock naming another host, and caches
+    os.symlink("other-container-123", os.path.join(path, "SingletonLock"))
+    os.makedirs(os.path.join(path, "Default", "Cache", "x"), exist_ok=True)
+    await once(path)
+    print(json.dumps({"cookies": lines, "lock": os.path.lexists(os.path.join(path, "SingletonLock")),
+                      "cache": os.path.exists(os.path.join(path, "Default", "Cache", "x")),
+                      "kept": os.path.isdir(path)}))
+
+asyncio.run(main())
+"""
+
+
+@case("r kept profile: the runner passes --profile-dir /profile/chrome; a cookie set in one Chrome run is sent in the next; a stale lock from another host and the caches are cleared; the profile stays")
+def _():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("atr", RUNNER)
+    atr = importlib.util.module_from_spec(spec)
+    saved = os.environ.pop("AT_RUNNER_TEST", None)
+    try:
+        spec.loader.exec_module(atr)
+    finally:
+        if saved is not None:
+            os.environ["AT_RUNNER_TEST"] = saved
+    cmd = atr.fetch_cmd("2023-2027")
+    check(cmd[-2:] == ["--profile-dir", "/profile/chrome"], f"fetch command {cmd}")
+    script = write("profile.py", PROFILE_JS)
+    path = os.path.join(WORK, "kept-profile")
+    xvfb = subprocess.Popen(["Xvfb", ":97", "-screen", "0", "1280x800x24", "-nolisten", "tcp"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(1.5)
+        res = subprocess.run([sys.executable, "-u", script, path], env=dict(os.environ, DISPLAY=":97", SCRAPER_PROXY="http://127.0.0.1:3128"),
+                             capture_output=True, text=True, timeout=120, cwd=WORK)
+        last = [l for l in res.stdout.splitlines() if l.startswith("{")]
+        check(last, f"no result: {res.stdout[-300:]} {res.stderr[-600:]}")
+        if last:
+            out = json.loads(last[-1])
+            check(len(out["cookies"]) == 2, f"page loads {out['cookies']}")
+            check(out["cookies"][:1] == [[]], f"first run sent a cookie: {out['cookies']}")
+            check(any("kept=1" in h for h in (out["cookies"][1:2] or [[]])[0]), f"second run did not send the cookie: {out['cookies']}")
+            check(not out["cache"], "cache not cleared")
+            check(out["kept"], "profile removed")
+    finally:
         xvfb.terminate()
         xvfb.wait()
 

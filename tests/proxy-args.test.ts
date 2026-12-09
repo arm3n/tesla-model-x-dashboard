@@ -71,7 +71,8 @@ describe("every browser launch uses the proxy arguments", () => {
     }
     expect(calls.length).toBe(6);
     for (const c of calls) expect(c).toContain("browser_args=");
-    for (const c of calls) expect(c).toMatch(/proxy_args\(\)\)\)?$/);
+    // proxy_args() is the last browser argument; the Autotrader fetcher may add its kept profile (**kw)
+    for (const c of calls) expect(c).toMatch(/proxy_args\(\)(, \*\*kw)?\)\)?$/);
     // the minimized Autotrader launch keeps its own arguments
     expect(calls.some((c) => c.includes("MINIMIZED_ARGS + proxy_args()"))).toBe(true);
   });

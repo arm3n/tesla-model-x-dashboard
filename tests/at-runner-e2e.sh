@@ -8,6 +8,6 @@ IMAGE=${1:?image}
 shift
 exec docker run --rm --network none --init \
   --cap-drop=ALL --security-opt no-new-privileges --read-only \
-  --tmpfs /tmp:rw,size=16g,mode=1777 --tmpfs /root:rw,size=64m \
+  --tmpfs /tmp:rw,size=1g,mode=1777 --tmpfs /root:rw,size=64m --tmpfs /profile:rw,size=256m,mode=1777 \
   --shm-size 1g --memory 2g --memory-swap 2g \
   "$IMAGE" python -u /app/tests/at_runner_e2e.py "$@"
