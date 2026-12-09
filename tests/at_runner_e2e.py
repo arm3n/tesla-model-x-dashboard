@@ -37,6 +37,9 @@ def case(name):
             except Exception as e:  # noqa: BLE001
                 FAILS.append(name)
                 print(f"FAIL {name}: {type(e).__name__}: {e}", flush=True)
+                if not isinstance(e, AssertionError):
+                    import traceback
+                    print("  " + " | ".join(traceback.format_exc().strip().splitlines()[-6:]), flush=True)
         run.__name__ = name
         CASES.append(run)
         return fn
@@ -62,12 +65,22 @@ def write(name, body):
 
 STUB_NC = write("stub_nc.py", """
     # Like `tailscale nc`: relay stdin<->TCP, exit when either direction ends.
-    # STUB_FREEZE_AFTER=n: after n bytes from the server, stop relaying both ways
-    # for STUB_FREEZE_S seconds (default: forever) without closing anything.
+    # Freeze once, without closing anything, for STUB_FREEZE_S seconds (default: forever):
+    #   STUB_FREEZE_AFTER=n   after n bytes from the server
+    #   STUB_FREEZE_AFTER_NL=1 after relaying the first chunk that holds a whole line
+    # STUB_FREEZE_UP=1 (default) also stops client->server bytes (a silent partition);
+    # 0 freezes only the server->client direction (a slow reader; heartbeats still flow).
+    # STUB_RCVBUF=n sets a small receive buffer so the server's sends block early.
     import os, socket, sys, threading, time
     host, port = sys.argv[1], int(sys.argv[2])
-    s = socket.create_connection((host, port))
+    s = socket.socket()
+    rcvbuf = int(os.environ.get("STUB_RCVBUF", "0"))
+    if rcvbuf:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, rcvbuf)
+    s.connect((host, port))
     freeze_after = int(os.environ.get("STUB_FREEZE_AFTER", "-1"))
+    freeze_nl = os.environ.get("STUB_FREEZE_AFTER_NL") == "1"
+    freeze_up = os.environ.get("STUB_FREEZE_UP", "1") == "1"
     freeze_s = float(os.environ.get("STUB_FREEZE_S", "1e9"))
     frozen = threading.Event()
     done = threading.Event()
@@ -77,7 +90,7 @@ STUB_NC = write("stub_nc.py", """
                 d = os.read(0, 4096)
                 if not d:
                     break
-                while frozen.is_set():
+                while freeze_up and frozen.is_set():
                     time.sleep(0.05)
                 s.sendall(d)
         except OSError:
@@ -85,6 +98,7 @@ STUB_NC = write("stub_nc.py", """
         done.set()
     def down():
         got = 0
+        froze = False
         try:
             while True:
                 d = s.recv(65536)
@@ -92,7 +106,9 @@ STUB_NC = write("stub_nc.py", """
                     break
                 got += len(d)
                 os.write(1, d)
-                if freeze_after >= 0 and got >= freeze_after and not frozen.is_set():
+                hit = (freeze_after >= 0 and got >= freeze_after) or (freeze_nl and b"\\n" in d)
+                if hit and not froze:
+                    froze = True
                     frozen.set()
                     time.sleep(freeze_s)
                     frozen.clear()
@@ -169,8 +185,11 @@ FETCH = write("fetch.py", """
         while True:
             print(line, flush=True)
     if mode == "pages_then_exit":
-        # about 20 MB, far more than the socket buffers, so the runner's sends block
-        for i in range(20):
+        # one small page first (reaches the client before its connector freezes), then about
+        # 7 MB: more than the socket buffers, so the runner's sends block, but less than the
+        # runner's pipe reader buffer (8 MiB), so this fetcher finishes writing and exits 0
+        print(page(0, 2), flush=True)
+        for i in range(1, 8):
             print("__AUTOTRADER_PAGE__" + json.dumps([{"vin": "7SAXCBE60PF%06d" % (i * 100 + k), "pad": "z" * 25000} for k in range(40)]) + "__END_PAGE__", flush=True)
         print("[Autotrader] Done", file=sys.stderr, flush=True)
         sys.exit(0)
@@ -201,8 +220,13 @@ def alive(pid):
         with open(f"/proc/{pid}/stat") as f:
             state = f.read().rsplit(")", 1)[1].split()[0]
         return state != "Z"
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):  # gone between open and read: ESRCH
         return False
+
+
+def gone(pid):
+    """Neither live nor a zombie: the pid no longer exists."""
+    return not os.path.exists(f"/proc/{pid}")
 
 
 def read_pids(path):
@@ -311,7 +335,7 @@ def _():
             check(code == want, f"{mode}: exit {code} {err[-200:]}")
             ps = read_pids(pids)
             check(len(ps) == 2, f"{mode}: pids {ps}")
-            check(not alive(ps[1]), f"{mode}: orphan {ps[1]} still alive after X")
+            check(gone(ps[1]), f"{mode}: orphan {ps[1]} still present (live or zombie) after X")
         finally:
             stop(r)
 
@@ -325,7 +349,7 @@ def _():
         code, out, err = finish(client(port), timeout=40)
         check(code == 0, f"exit {code} {err[-200:]}")
         ps = read_pids(pids)
-        check(ps and not alive(ps[1]), f"orphan alive {ps}")
+        check(ps and gone(ps[1]), f"orphan present (live or zombie) {ps}")
     finally:
         stop(r)
 
@@ -343,7 +367,12 @@ def _():
         if c.poll() is not None:
             out, err = c.communicate()
             raise AssertionError(f"client ended early: exit {c.returncode} err={err.decode()[-300:]!r}")
-        os.killpg(c.pid, signal.SIGKILL)  # as autotrader.ts kills the client's group
+        try:
+            os.killpg(c.pid, signal.SIGKILL)  # as autotrader.ts kills the client's group
+        except ProcessLookupError:
+            out, err = c.communicate()
+            raise AssertionError(f"client ended by itself: exit {c.returncode} out={out.decode()[-200:]!r} err={err.decode()[-300:]!r} "
+                                 f"runner={runner_log(r)[-600:]!r}")
         c.wait()
         t = time.monotonic()
         while any(alive(p) for p in ps) and time.monotonic() - t < 12:
@@ -369,7 +398,7 @@ def _():
         stop(r)
 
 
-@case("f second client during a run: exit 1, first run unaffected")
+@case("f second client during a run: X 75, exit 1 'busy', first run unaffected")
 def _():
     port = next(PORTS)
     r = start_runner(port, "slow_ok")
@@ -377,7 +406,7 @@ def _():
         c1 = client(port)
         time.sleep(0.5)
         code2, _, err2 = finish(client(port, extra={"REMOTE_RUN_FIRST_S": "3"}), timeout=20)
-        check(code2 == 1 and ("busy" in err2 or "not reachable" in err2), f"second: {code2} {err2[-200:]}")
+        check(code2 == 1 and "remote runner: busy" in err2, f"second: {code2} {err2[-200:]}")
         code1, out1, _ = finish(c1)
         check(code1 == 0 and "__AUTOTRADER_PAGE__" in out1, f"first: {code1}")
     finally:
@@ -455,13 +484,14 @@ def fake_server(script):
     return port
 
 
-@case("h client: EOF without X, unknown frame, bad X, duplicate X split across reads -> exit 1")
+@case("h client: EOF without X, unknown frame, bad X, duplicate X split across reads, X 75 -> exit 1")
 def _():
     for name, script in (
         ("eof", [b"O __AUTOTRADER_PAGE__[]__END_PAGE__\n"]),
         ("unknown", [b"Z what\n"]),
         ("badx", [b"X 300\n"]),
         ("dupx", [b"O a\n", b"X 0\n", 0.3, b"X 0\n"]),
+        ("busy", [b"X 75\n"]),
     ):
         port = fake_server(script)
         code, out, err = finish(client(port), timeout=20)
@@ -498,17 +528,99 @@ def _():
             stop(c)
 
 
-@case("j2 slow client after exit 0: no X, client exit 1 'closed without a result', complete pages only")
+# A slow reader: the connector relays the first small page, then stops reading (only that
+# direction) for 6 s while heartbeats keep flowing; the fetcher writes ~7 MB and exits 0.
+SLOW_READER = {"STUB_FREEZE_AFTER_NL": "1", "STUB_FREEZE_UP": "0", "STUB_FREEZE_S": "6", "STUB_RCVBUF": "32768",
+               "REMOTE_RUN_HEARTBEAT_S": "1"}
+
+
+def runner_log(r):
+    stop(r)
+    return r.stdout.read().decode(errors="replace")
+
+
+def complete_pages(out):
+    lines = out.splitlines()
+    for line in lines:
+        check(line.startswith("__AUTOTRADER_PAGE__") and line.endswith("__END_PAGE__"), f"incomplete line relayed: {line[:60]!r}…")
+    return len(lines)
+
+
+@case("j2 slow reader after fetcher exit 0, drain bound 2 s: runner drops the client without X; client exit 1 'closed without a result'; only complete pages")
+def _():
+    port = next(PORTS)
+    t0 = time.monotonic()
+    r = start_runner(port, "pages_then_exit", extra={"AT_RUNNER_DRAIN_S": "2"})
+    try:
+        code, out, err = finish(client(port, extra=SLOW_READER), timeout=40)
+        check(code == 1, f"exit {code} {err[-200:]}")
+        check("closed without a result" in err, err[-200:])
+        check(complete_pages(out) >= 1, "the first page did not arrive")
+        check(wait_exit(r, 15), "runner did not exit")
+        elapsed = time.monotonic() - t0
+        log = runner_log(r)
+        check("run end: code=0" in log and "client_gone=True" in log, f"runner log: {log[-400:]}")
+        check(elapsed < 20, f"took {elapsed:.1f}s")
+    finally:
+        stop(r)
+
+
+@case("j2c control: same slow reader with the drain bound above the freeze -> X 0, all 8 pages (the drain bound is what fails j2)")
+def _():
+    port = next(PORTS)
+    r = start_runner(port, "pages_then_exit", extra={"AT_RUNNER_DRAIN_S": "60"})
+    try:
+        code, out, err = finish(client(port, extra=SLOW_READER), timeout=60)
+        check(code == 0, f"exit {code} {err[-200:]}")
+        check(complete_pages(out) == 8, f"pages {len(out.splitlines())}")
+        check(wait_exit(r, 15), "runner did not exit")
+        log = runner_log(r)
+        check("run end: code=0" in log and "client_gone=False" in log, f"runner log: {log[-400:]}")
+    finally:
+        stop(r)
+
+
+def bun_scrape(port, extra):
+    """scrapeAutotrader with its default command under AUTOTRADER_REMOTE=nas; returns its result line."""
+    js = textwrap.dedent(f"""
+        import {{ scrapeAutotrader }} from "{APP}/src/scraper/autotrader.ts";
+        let partial = 0;
+        try {{
+          const all = await scrapeAutotrader(undefined, (b) => {{ partial += b.length; }});
+          console.log("RESULT " + JSON.stringify({{ ok: true, n: all.length, partial }}));
+        }} catch (e) {{
+          console.log("RESULT " + JSON.stringify({{ ok: false, partial, err: String(e) }}));
+        }}
+    """)
+    path = write(f"scrape-{port}.ts", js)
+    env = dict(os.environ, NODE_ENV="test", AUTOTRADER_REMOTE="nas", REMOTE_RUN_TEST="1",
+               REMOTE_RUN_CONNECT=json.dumps([sys.executable, "-u", STUB_NC, "127.0.0.1", str(port)]), **extra)
+    res = subprocess.run(["bun", path], env=env, capture_output=True, text=True, timeout=90, cwd=WORK)
+    line = [l for l in res.stdout.splitlines() if l.startswith("RESULT ")]
+    check(line, f"bun: {res.stdout[-300:]} {res.stderr[-300:]}")
+    return json.loads(line[-1][7:]), res.stdout + res.stderr
+
+
+@case("j2w the same slow reader through scrapeAutotrader (AUTOTRADER_REMOTE=nas): it fails, the streamed page is kept")
 def _():
     port = next(PORTS)
     r = start_runner(port, "pages_then_exit", extra={"AT_RUNNER_DRAIN_S": "2"})
     try:
-        c = client(port, extra={"STUB_FREEZE_AFTER": "1", "STUB_FREEZE_S": "6"})
-        code, out, err = finish(c, timeout=40)
-        check(code == 1, f"exit {code}")
-        check("closed without a result" in err or "not reachable" in err, err[-200:])
-        for line in out.splitlines():
-            check(line.startswith("__AUTOTRADER_PAGE__") and line.endswith("__END_PAGE__"), "incomplete page line relayed")
+        res, text = bun_scrape(port, SLOW_READER)
+        check(not res["ok"], f"reported success: {res}")
+        check(res["partial"] >= 2, f"streamed listings {res}")
+        check("closed without a result" in text, text[-300:])
+    finally:
+        stop(r)
+
+
+@case("a2 normal run through scrapeAutotrader (AUTOTRADER_REMOTE=nas, default command): 4 listings, success")
+def _():
+    port = next(PORTS)
+    r = start_runner(port, "ok")
+    try:
+        res, text = bun_scrape(port, {})
+        check(res["ok"] and res["n"] == 4, f"{res} {text[-300:]}")
     finally:
         stop(r)
 

@@ -154,6 +154,8 @@ async def main():
         print("[Autotrader] remote runner: stopped", file=sys.stderr, flush=True)
         return 1
     finally:
+        for sig in (signal.SIGTERM, signal.SIGINT):  # a second signal must not cut the cleanup short
+            loop.remove_signal_handler(sig)
         await stop_nc(proc)
 
 

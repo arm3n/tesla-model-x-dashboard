@@ -165,9 +165,7 @@ class Runner:
             except Exception:
                 writer.transport.abort()
             return
-        self.busy = True  # held until the process exits: no second run per container life
-        if self.server is not None:
-            self.server.close()  # stop accepting before the run, so late arrivals are refused
+        self.busy = True  # never released: one run per container life; later arrivals get X 75
         run = Run(self, reader, writer)
         self.active = run
         try:
@@ -204,7 +202,9 @@ class Run:
             self.cancelled.set()
             self.mark_gone()
 
-    async def send(self, frame):
+    async def send(self, frame, timeout=None):
+        """Send one frame. Frames during the run wait as long as the lease allows; after the
+        run (timeout=FLUSH_S) a client that stops reading is dropped instead."""
         if self.gone:
             return
         try:
@@ -212,7 +212,7 @@ class Run:
                 if self.gone:
                     return
                 self.writer.write(frame)
-                await self.writer.drain()
+                await asyncio.wait_for(self.writer.drain(), timeout)
         except Exception:
             self.cancel("client write failed")
 
@@ -284,7 +284,7 @@ class Run:
                     t.cancel()
         except Exception as e:  # spawn failure and the like: report it as the fetcher's own failure
             log(f"run error: {type(e).__name__}: {e}")
-            await self.send(f"E [Autotrader] FAILED: runner could not start the fetcher: {type(e).__name__}\n".encode())
+            await self.send(f"E [Autotrader] FAILED: runner could not start the fetcher: {type(e).__name__}\n".encode(), FLUSH_S)
         finally:
             await self.cleanup(proc, pipes, lease_task, run_dir, timed_out)
             code = proc.returncode if proc is not None else None
@@ -331,10 +331,10 @@ class Run:
             return
         rc = proc.returncode
         if timed_out:
-            await self.send(f"E [Autotrader] FAILED: runner timed out after {RUN_S:g}s\n".encode())
+            await self.send(f"E [Autotrader] FAILED: runner timed out after {RUN_S:g}s\n".encode(), FLUSH_S)
             code = EXIT_TIMEOUT
         elif rc < 0:
-            await self.send(f"E [Autotrader] FAILED: fetcher killed by signal {-rc}\n".encode())
+            await self.send(f"E [Autotrader] FAILED: fetcher killed by signal {-rc}\n".encode(), FLUSH_S)
             code = 128 - rc
         else:
             code = rc
