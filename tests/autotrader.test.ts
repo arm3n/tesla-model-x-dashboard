@@ -8,7 +8,7 @@ import { tmpdir } from "os";
 import { join } from "path";
 import { getDb, closeDb, getScraperLogs } from "../src/db.ts";
 import { refresh, type ScraperDef } from "../scripts/refresh.ts";
-import { scrapeAutotrader, parseItem, type AutotraderDeps } from "../src/scraper/autotrader.ts";
+import { scrapeAutotrader, parseItem, defaultAutotraderCmd, type AutotraderDeps } from "../src/scraper/autotrader.ts";
 import { ScraperIncompleteError, ScraperTimeoutError } from "../src/scraper/types.ts";
 import { MODEL_YEAR_RANGE } from "../src/scraper/model-years.ts";
 
@@ -286,6 +286,8 @@ describe("autotrader-fetch.py snippets in real Chromium", () => {
     normal: { html: normal, steps: [SNAPSHOT_JS] },
     marker: { html: doc("Autotrader", `<iframe src="https://geo.captcha-delivery.com/captcha/"></iframe>`), steps: [SNAPSHOT_JS] },
     denial: { html: doc("Access Denied", `<h1>Access Denied</h1>`), steps: [SNAPSHOT_JS] },
+    // The edge block page the hosted browser got on 2026-12-09 (wording and asset path as saved)
+    akamai: { html: doc("Autotrader - page unavailable", `<link href="/akamai-block/style.css"><p>We're sorry for any inconvenience, but the site is currently unavailable.</p><p>Incident Number: 18.0</p>`), steps: [SNAPSHOT_JS] },
     emptyTitle: { html: doc("", `<div>loading</div>`), steps: [SNAPSHOT_JS] },
     stale: { html: normal, steps: [MARK_STALE_JS, SNAPSHOT_JS, "__goto__", SNAPSHOT_JS] },
   };
@@ -351,6 +353,7 @@ describe("autotrader-fetch.py snippets in real Chromium", () => {
   test("SNAPSHOT_JS reports a challenge marker, denial text and an empty title", () => {
     expect(snap("marker").challenge_hits).toEqual(["captcha-delivery.com"]);
     expect(snap("denial").challenge_hits).toEqual(["denial-text"]);
+    expect(snap("akamai").challenge_hits).toEqual(["/akamai-block/", "denial-text"]);
     expect(snap("emptyTitle").title).toBe("");
     expect(snap("emptyTitle").challenge_hits).toEqual([]);
   });
@@ -363,5 +366,31 @@ describe("autotrader-fetch.py snippets in real Chromium", () => {
     const after = snap("stale", 2);
     expect(after.stale).toBe(false);
     expect(after.scripts.length).toBeGreaterThan(0);
+  });
+});
+
+// G9-AT-NAS: on the hosted server AUTOTRADER_REMOTE=nas runs the fetch on the home NAS runner.
+describe("Autotrader command selection", () => {
+  test("AUTOTRADER_REMOTE=nas: scripts/remote-run.py", () => {
+    const cmd = defaultAutotraderCmd({ AUTOTRADER_REMOTE: "nas" });
+    expect(cmd[0]).toBe("python");
+    expect(cmd[1]!.replace(/\\/g, "/")).toEndWith("scripts/remote-run.py");
+  });
+  test("unset or empty: the local fetcher", () => {
+    for (const env of [{}, { AUTOTRADER_REMOTE: "" }]) {
+      expect(defaultAutotraderCmd(env)[1]!.replace(/\\/g, "/")).toEndWith("scripts/autotrader-fetch.py");
+    }
+  });
+  test("any other value: a warning, then the local fetcher", () => {
+    const warn = console.warn;
+    const seen: string[] = [];
+    console.warn = (m: string) => { seen.push(String(m)); };
+    try {
+      expect(defaultAutotraderCmd({ AUTOTRADER_REMOTE: "NAS " })[1]!.replace(/\\/g, "/")).toEndWith("scripts/autotrader-fetch.py");
+    } finally {
+      console.warn = warn;
+    }
+    expect(seen.length).toBe(1);
+    expect(seen[0]).toContain("not recognised");
   });
 });

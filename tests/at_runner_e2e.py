@@ -1,0 +1,727 @@
+"""End-to-end checks of the NAS Autotrader runner (scripts/at_runner.py) and its
+client (scripts/remote-run.py), in the dashboard image on Linux, offline.
+
+Run with tests/at-runner-e2e.sh (docker run --network none --cap-drop=ALL
+--security-opt no-new-privileges --read-only --tmpfs /tmp --tmpfs /root, under
+tini). Stub fetchers stand in for autotrader-fetch.py; stub_nc.py stands in for
+`tailscale nc` and, like it, ends when either direction ends. The browser
+boundary case starts real Chrome through nodriver with the runner's proxy
+arguments. Prints one line per case and exits non-zero on any failure.
+"""
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+
+APP = os.environ.get("APP", "/app")
+RUNNER = f"{APP}/scripts/at_runner.py"
+CLIENT = f"{APP}/scripts/remote-run.py"
+WORK = tempfile.mkdtemp(prefix="e2e-", dir="/tmp")
+FAILS = []
+PORTS = iter(range(3201, 3299))
+
+
+def case(name):
+    def wrap(fn):
+        def run():
+            t = time.monotonic()
+            try:
+                fn()
+                print(f"PASS {name} ({time.monotonic() - t:.1f}s)", flush=True)
+            except Exception as e:  # noqa: BLE001
+                FAILS.append(name)
+                print(f"FAIL {name}: {type(e).__name__}: {e}", flush=True)
+        run.__name__ = name
+        CASES.append(run)
+        return fn
+    return wrap
+
+
+CASES = []
+
+
+def check(cond, msg):
+    if not cond:
+        raise AssertionError(msg)
+
+
+def write(name, body):
+    path = os.path.join(WORK, name)
+    with open(path, "w") as f:
+        f.write(textwrap.dedent(body))
+    return path
+
+
+# --- stubs -------------------------------------------------------------------
+
+STUB_NC = write("stub_nc.py", """
+    # Like `tailscale nc`: relay stdin<->TCP, exit when either direction ends.
+    # STUB_FREEZE_AFTER=n: after n bytes from the server, stop relaying both ways
+    # for STUB_FREEZE_S seconds (default: forever) without closing anything.
+    import os, socket, sys, threading, time
+    host, port = sys.argv[1], int(sys.argv[2])
+    s = socket.create_connection((host, port))
+    freeze_after = int(os.environ.get("STUB_FREEZE_AFTER", "-1"))
+    freeze_s = float(os.environ.get("STUB_FREEZE_S", "1e9"))
+    frozen = threading.Event()
+    done = threading.Event()
+    def up():
+        try:
+            while True:
+                d = os.read(0, 4096)
+                if not d:
+                    break
+                while frozen.is_set():
+                    time.sleep(0.05)
+                s.sendall(d)
+        except OSError:
+            pass
+        done.set()
+    def down():
+        got = 0
+        try:
+            while True:
+                d = s.recv(65536)
+                if not d:
+                    break
+                got += len(d)
+                os.write(1, d)
+                if freeze_after >= 0 and got >= freeze_after and not frozen.is_set():
+                    frozen.set()
+                    time.sleep(freeze_s)
+                    frozen.clear()
+        except OSError:
+            pass
+        done.set()
+    threading.Thread(target=up, daemon=True).start()
+    threading.Thread(target=down, daemon=True).start()
+    done.wait()
+    os._exit(0)
+""")
+
+FETCH = write("fetch.py", """
+    # Stub fetcher. MODE picks the behaviour; writes its own and its child's pid to PIDS.
+    import os, sys, time, signal, json
+    mode = os.environ.get("MODE", "ok")
+    pids = os.environ.get("PIDS")
+    def note(*p):
+        if pids:
+            with open(pids, "a") as f:
+                f.write(" ".join(map(str, p)) + "\\n")
+    page = lambda i, n: "__AUTOTRADER_PAGE__" + json.dumps([{"vin": "7SAXCBE60PF%06d" % (i * 100 + k), "pad": "x" * 200} for k in range(n)]) + "__END_PAGE__"
+    if mode == "ok":
+        print("[Autotrader] Launching undetected Chrome...", file=sys.stderr, flush=True)
+        print(page(1, 3), flush=True)
+        big = "__AUTOTRADER_PAGE__" + json.dumps([{"vin": "7SAXCBE60PF999999", "pad": "y" * 100000}]) + "__END_PAGE__"
+        print(big, flush=True)
+        print("[Autotrader] Done: 4 listings over 2 pages", file=sys.stderr, flush=True)
+        sys.stdout.write("partial-last-line-no-newline")
+        sys.exit(0)
+    if mode in ("exit2", "exit5"):
+        print(page(1, 2), flush=True)
+        print("[Autotrader] FAILED: Blocked on page 2: challenge evidence: /akamai-block/" if mode == "exit2" else "[Autotrader] FAILED: No page data on page 1", file=sys.stderr, flush=True)
+        sys.exit(2 if mode == "exit2" else 5)
+    if mode in ("orphan0", "orphan1"):
+        pid = os.fork()
+        if pid == 0:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            os.close(1); os.close(2)  # the orphan does not hold the pipes
+            time.sleep(600)
+            os._exit(0)
+        note(os.getpid(), pid)
+        print(page(1, 1), flush=True)
+        sys.exit(0 if mode == "orphan0" else 1)
+    if mode == "orphan_pipes":
+        pid = os.fork()
+        if pid == 0:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            time.sleep(600)  # holds stdout/stderr open
+            os._exit(0)
+        note(os.getpid(), pid)
+        print(page(1, 1), flush=True)
+        sys.exit(0)
+    if mode == "hang":
+        pid = os.fork()
+        if pid == 0:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            os.close(1); os.close(2)
+            time.sleep(600)
+            os._exit(0)
+        note(os.getpid(), pid)
+        print("[Autotrader] Loading page 1...", file=sys.stderr, flush=True)
+        while True:
+            time.sleep(1)
+    if mode == "flood":
+        pid = os.fork()
+        if pid == 0:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            os.close(1); os.close(2)
+            time.sleep(600)
+            os._exit(0)
+        note(os.getpid(), pid)
+        line = "x" * 60000
+        while True:
+            print(line, flush=True)
+    if mode == "pages_then_exit":
+        # about 20 MB, far more than the socket buffers, so the runner's sends block
+        for i in range(20):
+            print("__AUTOTRADER_PAGE__" + json.dumps([{"vin": "7SAXCBE60PF%06d" % (i * 100 + k), "pad": "z" * 25000} for k in range(40)]) + "__END_PAGE__", flush=True)
+        print("[Autotrader] Done", file=sys.stderr, flush=True)
+        sys.exit(0)
+    if mode == "slow_ok":
+        print(page(1, 2), flush=True)
+        time.sleep(1.0)
+        print("[Autotrader] Done", file=sys.stderr, flush=True)
+        sys.exit(0)
+    if mode == "sigkill":
+        print(page(1, 1), flush=True)
+        os.kill(os.getpid(), signal.SIGKILL)
+    sys.exit(9)
+""")
+
+HANG_NC = write("hang_nc.py", """
+    # A connector that never answers and holds stderr open.
+    import time
+    while True:
+        time.sleep(1)
+""")
+
+
+# --- helpers -----------------------------------------------------------------
+
+def alive(pid):
+    """True for a live process; a zombie (killed, awaiting reaping) counts as dead."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            state = f.read().rsplit(")", 1)[1].split()[0]
+        return state != "Z"
+    except FileNotFoundError:
+        return False
+
+
+def read_pids(path):
+    try:
+        with open(path) as f:
+            return [int(x) for line in f for x in line.split()]
+    except FileNotFoundError:
+        return []
+
+
+def start_runner(port, mode="ok", extra=None, pids=None, test=True):
+    # the runner passes a minimal env to the fetcher, so the stub's MODE and PIDS go through `env`
+    env = {"PATH": os.environ["PATH"], "HOME": "/root", "AT_RUNNER_PORT": str(port), "AT_RUNNER_YEARS": "2023-2027",
+           "AT_RUNNER_FETCH_CMD": json.dumps(["env", f"MODE={mode}", f"PIDS={pids or ''}", sys.executable, "-u", FETCH])}
+    if test:
+        env["AT_RUNNER_TEST"] = "1"
+    env.update(extra or {})
+    cmd = [sys.executable, "-u", RUNNER]
+    p = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        try:
+            socket.create_connection(("127.0.0.1", port), timeout=0.2).close()
+            # that probe connection is an invalid handshake; the runner just closes it
+            return p
+        except OSError:
+            if p.poll() is not None:
+                raise AssertionError(f"runner exited early: {p.stdout.read().decode()[-500:]}")
+            time.sleep(0.1)
+    raise AssertionError("runner did not listen")
+
+
+def client(port, extra=None, connect=None, timeout=60, new_session=False):
+    env = {"PATH": os.environ["PATH"], "HOME": "/root", "REMOTE_RUN_TEST": "1",
+           "REMOTE_RUN_CONNECT": json.dumps(connect or [sys.executable, "-u", STUB_NC, "127.0.0.1", str(port)])}
+    env.update(extra or {})
+    return subprocess.Popen([sys.executable, "-u", CLIENT, "--years", "2023-2027"], env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=new_session)
+
+
+def finish(p, timeout=60):
+    out, err = p.communicate(timeout=timeout)
+    return p.returncode, out.decode(), err.decode()
+
+
+def wait_exit(p, timeout):
+    try:
+        p.wait(timeout=timeout)
+        return True
+    except subprocess.TimeoutExpired:
+        return False
+
+
+def stop(p):
+    if p and p.poll() is None:
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        p.wait()
+
+
+# --- cases -------------------------------------------------------------------
+
+@case("a normal run: frames relayed, >64 KiB line intact, partial last line, exit 0, runner exits 0")
+def _():
+    port = next(PORTS)
+    r = start_runner(port, "ok")
+    try:
+        code, out, err = finish(client(port))
+        check(code == 0, f"client exit {code}, err={err[-300:]}")
+        lines = out.split("\n")
+        check(lines[0].startswith("__AUTOTRADER_PAGE__") and lines[0].endswith("__END_PAGE__"), "first page")
+        check(len(lines[1]) > 65536 and lines[1].endswith("__END_PAGE__"), f"big line length {len(lines[1])}")
+        check("partial-last-line-no-newline" in out, "partial last line")
+        check("[Autotrader] Done: 4 listings" in err, "stderr relayed")
+        check(wait_exit(r, 10) and r.returncode == 0, f"runner exit {r.poll()}")
+    finally:
+        stop(r)
+
+
+@case("b fetcher exit 2 and 5: same exit code and last [Autotrader] line")
+def _():
+    for mode, want in (("exit2", 2), ("exit5", 5)):
+        port = next(PORTS)
+        r = start_runner(port, mode)
+        try:
+            code, out, err = finish(client(port))
+            check(code == want, f"{mode}: exit {code}")
+            last = [l for l in err.splitlines() if l.startswith("[Autotrader]")][-1]
+            check("FAILED" in last, f"{mode}: last line {last!r}")
+            check("__AUTOTRADER_PAGE__" in out, f"{mode}: streamed page kept")
+        finally:
+            stop(r)
+
+
+@case("c orphan that ignores SIGTERM, parent exit 0 and 1: dead before X arrives")
+def _():
+    for mode, want in (("orphan0", 0), ("orphan1", 1)):
+        port = next(PORTS)
+        pids = os.path.join(WORK, f"pids-{mode}")
+        r = start_runner(port, mode, pids=pids)
+        try:
+            c = client(port)
+            code, out, err = finish(c)
+            check(code == want, f"{mode}: exit {code} {err[-200:]}")
+            ps = read_pids(pids)
+            check(len(ps) == 2, f"{mode}: pids {ps}")
+            check(not alive(ps[1]), f"{mode}: orphan {ps[1]} still alive after X")
+        finally:
+            stop(r)
+
+
+@case("c2 orphan holding the pipes: killed, drain completes, exit 0")
+def _():
+    port = next(PORTS)
+    pids = os.path.join(WORK, "pids-orphan-pipes")
+    r = start_runner(port, "orphan_pipes", pids=pids)
+    try:
+        code, out, err = finish(client(port), timeout=40)
+        check(code == 0, f"exit {code} {err[-200:]}")
+        ps = read_pids(pids)
+        check(ps and not alive(ps[1]), f"orphan alive {ps}")
+    finally:
+        stop(r)
+
+
+@case("d client killed mid-run: fetcher group gone within 10 s, runner exits")
+def _():
+    port = next(PORTS)
+    pids = os.path.join(WORK, "pids-d")
+    r = start_runner(port, "hang", pids=pids)
+    try:
+        c = client(port, new_session=True)
+        time.sleep(2)
+        ps = read_pids(pids)
+        check(len(ps) == 2 and all(alive(p) for p in ps), f"not running: {ps}")
+        if c.poll() is not None:
+            out, err = c.communicate()
+            raise AssertionError(f"client ended early: exit {c.returncode} err={err.decode()[-300:]!r}")
+        os.killpg(c.pid, signal.SIGKILL)  # as autotrader.ts kills the client's group
+        c.wait()
+        t = time.monotonic()
+        while any(alive(p) for p in ps) and time.monotonic() - t < 12:
+            time.sleep(0.1)
+        check(not any(alive(p) for p in ps), f"group alive after {time.monotonic() - t:.1f}s")
+        check(time.monotonic() - t <= 10.5, f"took {time.monotonic() - t:.1f}s")
+        check(wait_exit(r, 15), "runner did not exit")
+    finally:
+        stop(r)
+
+
+@case("e runner timeout: E line and X 7")
+def _():
+    port = next(PORTS)
+    pids = os.path.join(WORK, "pids-e")
+    r = start_runner(port, "hang", pids=pids, extra={"AT_RUNNER_RUN_S": "3"})
+    try:
+        code, out, err = finish(client(port), timeout=40)
+        check(code == 7, f"exit {code}")
+        check("[Autotrader] FAILED: runner timed out after 3s" in err, err[-300:])
+        check(not any(alive(p) for p in read_pids(pids)), "group alive")
+    finally:
+        stop(r)
+
+
+@case("f second client during a run: exit 1, first run unaffected")
+def _():
+    port = next(PORTS)
+    r = start_runner(port, "slow_ok")
+    try:
+        c1 = client(port)
+        time.sleep(0.5)
+        code2, _, err2 = finish(client(port, extra={"REMOTE_RUN_FIRST_S": "3"}), timeout=20)
+        check(code2 == 1 and ("busy" in err2 or "not reachable" in err2), f"second: {code2} {err2[-200:]}")
+        code1, out1, _ = finish(c1)
+        check(code1 == 0 and "__AUTOTRADER_PAGE__" in out1, f"first: {code1}")
+    finally:
+        stop(r)
+
+
+@case("g wrong, slow and oversized first lines are closed; the runner stays free for a valid run")
+def _():
+    port = next(PORTS)
+    r = start_runner(port, "ok")
+    try:
+        for payload, wait in ((b"HELLO\n", 0), (b"", 6.5), (b"R" * 200, 0), (b"RUN autotrader\nextra", 0)):
+            s = socket.create_connection(("127.0.0.1", port))
+            if payload:
+                s.sendall(payload)
+            s.settimeout(10)
+            t = time.monotonic()
+            try:
+                data = s.recv(100)
+            except ConnectionResetError:
+                data = b""
+            s.close()
+            if payload.startswith(b"RUN autotrader\n"):
+                # a valid handshake followed by a non-heartbeat byte: the run is cancelled, no X
+                check(b"X " not in data, f"X after bad bytes: {data!r}")
+                return  # that consumed the run; the runner exits
+            check(data == b"", f"{payload[:10]!r}: got {data!r}")
+            if wait:
+                check(time.monotonic() - t <= wait, "slow first line not closed in time")
+        check(r.poll() is None, "runner exited")
+    finally:
+        stop(r)
+
+
+@case("g2 after rejected first lines a valid run still works")
+def _():
+    port = next(PORTS)
+    r = start_runner(port, "ok")
+    try:
+        for payload in (b"HELLO\n", b"R" * 200):
+            s = socket.create_connection(("127.0.0.1", port))
+            s.sendall(payload)
+            s.settimeout(10)
+            try:
+                s.recv(10)
+            except ConnectionResetError:
+                pass
+            s.close()
+        code, _, err = finish(client(port))
+        check(code == 0, f"exit {code} {err[-200:]}")
+    finally:
+        stop(r)
+
+
+def fake_server(script):
+    """A runner stand-in that sends the given chunks (with pauses) after the handshake."""
+    srv = socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+
+    def serve():
+        conn, _ = srv.accept()
+        conn.recv(100)
+        for item in script:
+            if isinstance(item, (int, float)):
+                time.sleep(item)
+            else:
+                conn.sendall(item)
+        time.sleep(0.5)
+        conn.close()
+        srv.close()
+    threading.Thread(target=serve, daemon=True).start()
+    return port
+
+
+@case("h client: EOF without X, unknown frame, bad X, duplicate X split across reads -> exit 1")
+def _():
+    for name, script in (
+        ("eof", [b"O __AUTOTRADER_PAGE__[]__END_PAGE__\n"]),
+        ("unknown", [b"Z what\n"]),
+        ("badx", [b"X 300\n"]),
+        ("dupx", [b"O a\n", b"X 0\n", 0.3, b"X 0\n"]),
+    ):
+        port = fake_server(script)
+        code, out, err = finish(client(port), timeout=20)
+        check(code == 1, f"{name}: exit {code}")
+        check("[Autotrader] remote runner:" in err, f"{name}: {err[-200:]}")
+
+
+@case("i client keeps its side open: a long run through an nc that ends on stdin EOF succeeds")
+def _():
+    port = next(PORTS)
+    r = start_runner(port, "slow_ok")
+    try:
+        code, out, err = finish(client(port))
+        check(code == 0, f"exit {code} {err[-200:]}")
+    finally:
+        stop(r)
+
+
+@case("j silent partition while the fetcher floods: cancelled within the lease, group gone <= 10 s later, runner exits")
+def _():
+    port = next(PORTS)
+    pids = os.path.join(WORK, "pids-j")
+    r = start_runner(port, "flood", pids=pids, extra={"AT_RUNNER_LEASE_S": "3"})
+    c = None
+    try:
+        c = client(port, extra={"STUB_FREEZE_AFTER": "200000", "REMOTE_RUN_HEARTBEAT_S": "0.5"}, new_session=True)
+        t0 = time.monotonic()
+        check(wait_exit(r, 3 + 10 + 3), f"runner still running after {time.monotonic() - t0:.1f}s")
+        ps = read_pids(pids)
+        check(ps and not any(alive(p) for p in ps), f"group alive {ps}")
+    finally:
+        stop(r)
+        if c:
+            stop(c)
+
+
+@case("j2 slow client after exit 0: no X, client exit 1 'closed without a result', complete pages only")
+def _():
+    port = next(PORTS)
+    r = start_runner(port, "pages_then_exit", extra={"AT_RUNNER_DRAIN_S": "2"})
+    try:
+        c = client(port, extra={"STUB_FREEZE_AFTER": "1", "STUB_FREEZE_S": "6"})
+        code, out, err = finish(c, timeout=40)
+        check(code == 1, f"exit {code}")
+        check("closed without a result" in err or "not reachable" in err, err[-200:])
+        for line in out.splitlines():
+            check(line.startswith("__AUTOTRADER_PAGE__") and line.endswith("__END_PAGE__"), "incomplete page line relayed")
+    finally:
+        stop(r)
+
+
+@case("k connector that never answers and holds stderr: client fails in time, connector reaped; via scrapeAutotrader too")
+def _():
+    c = client(0, connect=[sys.executable, "-u", HANG_NC], extra={"REMOTE_RUN_FIRST_S": "2"})
+    t = time.monotonic()
+    code, out, err = finish(c, timeout=20)
+    check(code == 1 and "not reachable" in err, f"{code} {err[-200:]}")
+    check(time.monotonic() - t < 8, f"took {time.monotonic() - t:.1f}s")
+    leftover = subprocess.run(["pgrep", "-f", HANG_NC], capture_output=True, text=True).stdout.split()
+    check(not [p for p in leftover if alive(int(p))], f"connector alive {leftover}")
+    js = textwrap.dedent(f"""
+        import {{ scrapeAutotrader }} from "{APP}/src/scraper/autotrader.ts";
+        const t = Date.now();
+        try {{ await scrapeAutotrader(undefined, undefined, {{ cmd: ["{sys.executable}", "{CLIENT}"], timeoutMs: 30000 }}); console.log("NOERROR"); }}
+        catch (e) {{ console.log("ERR " + (Date.now() - t) + " " + String(e)); }}
+    """)
+    path = write("k.ts", js)
+    env = dict(os.environ, REMOTE_RUN_TEST="1", REMOTE_RUN_FIRST_S="2",
+               REMOTE_RUN_CONNECT=json.dumps([sys.executable, "-u", HANG_NC]), NODE_ENV="test")
+    res = subprocess.run(["bun", path], env=env, capture_output=True, text=True, timeout=60, cwd=WORK)
+    line = [l for l in res.stdout.splitlines() if l.startswith("ERR ") or l == "NOERROR"]
+    check(line and line[-1].startswith("ERR "), f"bun: {res.stdout[-300:]} {res.stderr[-300:]}")
+    ms = int(line[-1].split()[1])
+    check(ms < 10000 and "not reachable" in line[-1], line[-1])
+
+
+@case("l runner SIGTERM mid-run: group gone, runner exits")
+def _():
+    port = next(PORTS)
+    pids = os.path.join(WORK, "pids-l")
+    r = start_runner(port, "hang", pids=pids)
+    c = None
+    try:
+        c = client(port)
+        time.sleep(2)
+        r.send_signal(signal.SIGTERM)
+        check(wait_exit(r, 15), "runner did not exit")
+        ps = read_pids(pids)
+        check(ps and not any(alive(p) for p in ps), f"group alive {ps}")
+        code, _, err = finish(c, timeout=20)
+        check(code == 1, f"client exit {code}")
+    finally:
+        stop(r)
+        if c:
+            stop(c)
+
+
+@case("m fetcher killed by signal 9: E line and X 137")
+def _():
+    port = next(PORTS)
+    r = start_runner(port, "sigkill")
+    try:
+        code, out, err = finish(client(port))
+        check(code == 137, f"exit {code}")
+        check("fetcher killed by signal 9" in err, err[-200:])
+    finally:
+        stop(r)
+
+
+@case("n proxy guard: missing or different SCRAPER_PROXY / AT_RUNNER_BYPASS_LOOPBACK -> exit 2; exact values start")
+def _():
+    base = {"PATH": os.environ["PATH"], "HOME": "/root"}
+    for extra in ({}, {"SCRAPER_PROXY": "http://127.0.0.1:3128"}, {"AT_RUNNER_BYPASS_LOOPBACK": "1"},
+                  {"SCRAPER_PROXY": "http://127.0.0.1:3129", "AT_RUNNER_BYPASS_LOOPBACK": "1"},
+                  {"SCRAPER_PROXY": "http://127.0.0.1:3128", "AT_RUNNER_BYPASS_LOOPBACK": "0"}):
+        res = subprocess.run([sys.executable, RUNNER], env=dict(base, **extra), capture_output=True, text=True, timeout=30)
+        check(res.returncode == 2 and "refusing to start" in res.stdout, f"{extra}: {res.returncode} {res.stdout[-200:]}")
+    # the exact values pass the guard and read the years from model-years.ts; port 3129 is free here
+    p = subprocess.Popen([sys.executable, "-u", RUNNER], env=dict(base, SCRAPER_PROXY="http://127.0.0.1:3128", AT_RUNNER_BYPASS_LOOPBACK="1"),
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    try:
+        line = p.stdout.readline().decode()
+        check("listening on 127.0.0.1:3129 (years 20" in line, line)
+        p.send_signal(signal.SIGTERM)
+        check(wait_exit(p, 10) and p.returncode == 0, f"exit {p.returncode}")
+    finally:
+        stop(p)
+
+
+@case("o container hardening in effect: no capabilities, no_new_privs, read-only root")
+def _():
+    status = open("/proc/self/status").read()
+    caps = {l.split(":")[0]: l.split(":")[1].strip() for l in status.splitlines() if l.startswith("Cap")}
+    check(int(caps["CapEff"], 16) == 0 and int(caps["CapBnd"], 16) == 0, f"caps {caps}")
+    # kernel 4.4 has no NoNewPrivs line in /proc; ask the kernel (PR_GET_NO_NEW_PRIVS = 39)
+    import ctypes
+    nnp = ctypes.CDLL(None, use_errno=True).prctl(39, 0, 0, 0, 0)
+    check(nnp == 1, f"no_new_privs = {nnp}")
+    try:
+        open("/app/e2e-write-probe", "w")
+        raise AssertionError("root filesystem is writable")
+    except OSError:
+        pass
+
+
+@case("p heartbeats during cleanup: no reset before X, repeated")
+def _():
+    for _ in range(5):
+        port = next(PORTS)
+        r = start_runner(port, "slow_ok")
+        try:
+            code, out, err = finish(client(port, extra={"REMOTE_RUN_HEARTBEAT_S": "0.05"}))
+            check(code == 0 and "__AUTOTRADER_PAGE__" in out, f"exit {code} {err[-200:]}")
+            check(wait_exit(r, 10) and r.returncode == 0, "runner exit")
+        finally:
+            stop(r)
+
+
+BOUNDARY_JS = r"""
+import asyncio, json, os, socket, sys, threading, time
+sys.path.insert(0, "/app/scripts")
+from proxy_args import proxy_args
+import nodriver as uc
+
+direct_hits, proxy_lines = [], []
+
+def serve_direct():
+    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", 8081)); s.listen(50)
+    while True:
+        c, _ = s.accept()
+        try:
+            line = c.recv(4096).split(b"\r\n")[0].decode(errors="replace")
+            direct_hits.append(line)
+            if " /page " in line:
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(PAGE) + PAGE)
+            else:
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+        finally:
+            c.close()
+
+PAGE = b'''<html><head><title>boundary</title></head><body>
+<img src="http://127.0.0.1:8081/img-ip"><img src="http://localhost:8081/img-name"><img src="http://169.254.1.1/img-ll">
+<script>
+fetch("http://127.0.0.1:8081/fetch-ip").catch(()=>{});
+var r = new Image(); r.src = "http://test.example/redir";  // no-cors: the redirect is followed
+setTimeout(()=>{document.title="done"}, 3000);
+</script></body></html>'''
+
+def serve_proxy():
+    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", 3128)); s.listen(50)
+    while True:
+        c, _ = s.accept()
+        try:
+            line = c.recv(4096).split(b"\r\n")[0].decode(errors="replace")
+            proxy_lines.append(line)
+            if "test.example/redir" in line:
+                c.sendall(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:8081/redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            elif "8081/page " in line:
+                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(PAGE) + PAGE)
+            else:
+                c.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        finally:
+            c.close()
+
+async def main():
+    threading.Thread(target=serve_direct, daemon=True).start()
+    threading.Thread(target=serve_proxy, daemon=True).start()
+    time.sleep(0.3)
+    # Test-only: switch off Chrome's local-network-access blocking so a loopback request is never
+    # suppressed before it is sent; any request Chrome does send must then go to the proxy.
+    extra = ["--disable-features=LocalNetworkAccessChecks,PrivateNetworkAccessRespectPreflightResults,BlockInsecurePrivateNetworkRequests"]
+    b = await uc.start(headless=False, browser_args=proxy_args() + extra)
+    try:
+        # a loopback page: Chrome's local-network rules never stop its loopback subrequests
+        tab = await b.get("http://127.0.0.1:8081/page")
+        await asyncio.sleep(5)
+    finally:
+        b.stop()
+    print(json.dumps({"direct": direct_hits, "proxy": proxy_lines, "args": proxy_args()}))
+
+asyncio.run(main())
+"""
+
+
+@case("q browser boundary (real Chrome via nodriver): with the runner's arguments loopback, localhost, link-local and a redirect all go to the proxy; without the flag Chrome connects directly")
+def _():
+    script = write("boundary.py", BOUNDARY_JS)
+    xvfb = subprocess.Popen(["Xvfb", ":97", "-screen", "0", "1280x800x24", "-nolisten", "tcp"],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        time.sleep(1.5)
+        results = {}
+        for name, bypass in (("runner", "1"), ("railway", "")):
+            env = dict(os.environ, DISPLAY=":97", SCRAPER_PROXY="http://127.0.0.1:3128", AT_RUNNER_BYPASS_LOOPBACK=bypass,
+                       TMPDIR=WORK, XDG_CACHE_HOME=WORK, XDG_CONFIG_HOME=WORK)
+            res = subprocess.run([sys.executable, "-u", script], env=env, capture_output=True, text=True, timeout=90, cwd=WORK)
+            last = [l for l in res.stdout.splitlines() if l.startswith("{")]
+            check(last, f"{name}: no result: {res.stdout[-300:]} {res.stderr[-500:]}")
+            results[name] = json.loads(last[-1])
+        run = results["runner"]
+        check("--proxy-bypass-list=<-loopback>" in run["args"], f"runner args {run['args']}")
+        check(run["direct"] == [], f"runner: direct hits {run['direct']}")
+        joined = " ".join(run["proxy"])
+        for want in ("127.0.0.1:8081/img-ip", "localhost:8081/img-name", "169.254.1.1/img-ll", "127.0.0.1:8081/fetch-ip", "127.0.0.1:8081/redirected"):
+            check(want in joined, f"runner: {want} not seen by the proxy: {run['proxy']}")
+        rail = results["railway"]
+        check(any("/page" in h for h in rail["direct"]) and any("img-ip" in h for h in rail["direct"]),
+              f"control: no direct hits without the flag: {rail}")
+        print(f"  runner proxy saw: {[l for l in run['proxy'] if '8081' in l or '169.254' in l or 'example' in l]}", flush=True)
+    finally:
+        xvfb.terminate()
+        xvfb.wait()
+
+
+if __name__ == "__main__":
+    only = sys.argv[1:]
+    for c in CASES:
+        if not only or any(c.__name__.startswith(o) for o in only):
+            c()
+    print(f"{len(CASES) - len(FAILS)} passed, {len(FAILS)} failed" + (f": {FAILS}" if FAILS else ""), flush=True)
+    sys.exit(1 if FAILS else 0)

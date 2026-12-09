@@ -175,6 +175,8 @@ Set `DASHBOARD_PASSWORD` (and the API keys you use) as the host's variables, nev
 
 Car-site proxy (optional): car sites may refuse a cloud server's address, so the browser sources can send Chrome's traffic through a home proxy instead. Set `TS_AUTHKEY` to a Tailscale auth key (tagged, ephemeral, reusable) for a tailnet whose policy lets this server reach only the proxy's port 3128. `start.sh` writes the key to a private temporary file for `tailscale up`, deletes it, and removes `TS_AUTHKEY` from the environment before any other process starts; the script runs as PID 1 and its final `exec` replaces PID 1's environment, so neither the server, Chrome nor `/proc/1/environ` holds the key afterwards. With `SCRAPER_PROXY` set, `scripts/proxy_args.py` gives each Chrome launch `--proxy-server` and `--webrtc-ip-handling-policy=disable_non_proxied_udp`, which blocks WebRTC UDP outside the proxy; host names are then resolved at the proxy. Without `TS_AUTHKEY` (and at home) nothing changes. `tests/start-sh-proxy.stub.sh` tests this part of `start.sh` offline with stub programs; it needs Linux and root, so run it in a throwaway container.
 
+Autotrader on the home NAS (optional): Autotrader blocks the hosted browser even through the proxy, but not a browser on the NAS. With `AUTOTRADER_REMOTE=nas` the hosted server does not start Chrome for Autotrader; `scripts/remote-run.py` connects over the tailnet (`tailscale nc nas-car-proxy 3129`) to `scripts/at_runner.py`, which runs `autotrader-fetch.py` on the NAS through the same proxy and sends back its output lines and exit code. The runner container (`docker/at-runner.sh`, the same image) shares the proxy node's network, listens only on `127.0.0.1:3129`, runs one fixed command with the years from `model-years.ts`, refuses to start without `SCRAPER_PROXY=http://127.0.0.1:3128` and `AT_RUNNER_BYPASS_LOOPBACK=1` (which adds `--proxy-bypass-list=<-loopback>`, so even loopback and link-local requests go through the proxy), and exits after each run so Docker restarts it. The client sends a heartbeat every 10 s; without one for 30 s, or when either side goes away, the runner kills the fetcher's whole process group. A run counts as complete only when every output line arrived. Any other value of `AUTOTRADER_REMOTE` is reported and ignored. `tests/at-runner-e2e.sh` runs `tests/at_runner_e2e.py` (runner, client and a real-Chrome proxy check, offline) in the built image.
+
 The container runs as root, so nodriver turns Chrome's sandbox off. The consequence: a browser exploit on a dealer page that a scraper visits could reach the service's API keys and the shared favorites and edits. This is accepted for a small private dashboard; don't reuse those API keys anywhere that matters more.
 
 ### Refresh Data
@@ -226,6 +228,8 @@ scripts/
   edmunds-vdp-fetch.py   Python nodriver scraper for single Edmunds listings
   cars-com-fetch.py      Python nodriver scraper for Cars.com
   autotrader-fetch.py    Python nodriver scraper for Autotrader search pages
+  at_runner.py           Autotrader runner for the home NAS container
+  remote-run.py          Runs Autotrader on the NAS runner (AUTOTRADER_REMOTE=nas)
 public/
   index.html             Single-file dashboard (AG Grid + vanilla JS)
 tests/                   bun test suites
