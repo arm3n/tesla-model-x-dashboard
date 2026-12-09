@@ -37,7 +37,7 @@ describe("proxy_args.py", () => {
     expect(r.err).toBe("");
   });
 
-  test("AT_RUNNER_BYPASS_LOOPBACK is gone: no <-loopback> flag (it got the Autotrader block page)", () => {
+  test("AT_RUNNER_BYPASS_LOOPBACK is gone: no <-loopback> flag (Autotrader loads with it got the block page)", () => {
     for (const b of ["1", "0", ""]) {
       expect(run("http://127.0.0.1:3128", b).args).toEqual([
         "--proxy-server=http://127.0.0.1:3128",

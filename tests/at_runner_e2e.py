@@ -854,73 +854,101 @@ def _():
 
 
 BOUNDARY_JS = r"""
-import asyncio, importlib.util, json, os, socket, sys, threading, time
+import asyncio, json, os, socket, ssl, sys, threading, time
 sys.path.insert(0, "/app/scripts")
 from proxy_args import proxy_args
 import nodriver as uc
 
-direct_hits, proxy_lines = [], []
+direct_hits, tcp_only, proxy_lines, errors = [], [], [], []
+tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+tls.load_cert_chain(sys.argv[1], sys.argv[2])
 
-def first_line(c):
-    return c.recv(4096).split(b"\r\n")[0].decode(errors="replace")
-
-def serve_direct():
-    # every loopback address (127.0.0.1, 127.0.0.2, localhost) lands here; any hit is a direct connection
+def listen(addr, handler):
     s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s.bind(("0.0.0.0", 8081)); s.listen(50)
-    while True:
-        c, _ = s.accept()
+    s.bind(addr); s.listen(100)
+    def one(c):
         try:
-            direct_hits.append(first_line(c))
-            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            c.settimeout(3)
+            handler(c)
+        except Exception as e:
+            errors.append(f"{addr}: {type(e).__name__}: {e}")
         finally:
             c.close()
+    def loop():
+        while True:
+            c, _ = s.accept()
+            threading.Thread(target=one, args=(c,), daemon=True).start()
+    threading.Thread(target=loop, daemon=True).start()
+
+def direct(c):
+    # every loopback address lands here: an HTTP line is a request that got out, anything else only a TCP connection
+    try:
+        data = c.recv(4096)
+    except OSError:  # reset, or idle for 3 s
+        data = b""
+    if not data:
+        tcp_only.append(1)
+        return
+    direct_hits.append(data.split(b"\r\n")[0].decode(errors="replace"))
+    c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
 
 PAGE = b'''<html><head><title>boundary</title></head><body>
-<img src="http://test.example/ok-img"><script src="http://test.example/ok-js"></script>
+<img src="/ok-img"><script src="/ok-js"></script>
 <img src="http://127.0.0.1:8081/img-ip"><img src="http://localhost:8081/img-name"><img src="http://127.0.0.2:8081/img-ip2">
-<img src="http://127.0.0.11:8081/img-dns"><img src="http://0.0.0.0:8081/img-any">
+<img src="http://127.0.0.11:8081/img-dns">
 <iframe src="http://127.0.0.2:8081/frame2"></iframe><iframe src="http://localhost:8081/frame-name"></iframe>
 <script>
-fetch("http://127.0.0.1:8081/fetch-ip").catch(()=>{});
-fetch("http://127.0.0.2:8081/fetch-ip2", {method: "POST", body: "x"}).catch(()=>{});
-fetch("http://test.example/ok-fetch").catch(()=>{});
+window.out = {secure: isSecureContext, perm: {}, fetches: {}};
+for (const name of ["loopback-network", "local-network"])
+  navigator.permissions.query({name}).then(s => { out.perm[name] = s.state; }, e => { out.perm[name] = "error " + e.message; });
+const t0 = performance.now();
+for (const [k, u, o] of [["ip", "http://127.0.0.1:8081/fetch-ip", {}], ["ip2", "http://127.0.0.2:8081/fetch-ip2", {method: "POST", body: "x", mode: "no-cors"}]])
+  fetch(u, {mode: "no-cors", ...o}).then(() => { out.fetches[k] = "ok"; }, () => { out.fetches[k] = "rejected"; });
+fetch("/ok-fetch").then(() => { out.fetches.own = "ok"; }, () => { out.fetches.own = "rejected"; });
 try { new WebSocket("ws://127.0.0.1:8081/ws"); new WebSocket("ws://127.0.0.2:8081/ws2"); } catch (e) {}
-var r = new Image(); r.src = "http://test.example/redir";  // the proxy answers 302 to loopback
-setTimeout(()=>{ location.href = "http://127.0.0.2:8081/nav2"; }, 2500);
+var r = new Image(); r.src = "/redir";  // answers 302 to loopback
 </script></body></html>'''
 
-def serve_proxy():
-    # stands in for Squid: serves the public test page, its resources and a redirect to loopback
-    s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s.bind(("127.0.0.1", 3128)); s.listen(50)
-    while True:
-        c, _ = s.accept()
+def proxy(c):
+    # stands in for Squid: a CONNECT tunnel to the public https test site, nothing else
+    line = c.recv(4096).split(b"\r\n")[0].decode(errors="replace")
+    if not line.startswith("CONNECT test.example:443 "):
+        proxy_lines.append(line)
+        c.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        return
+    c.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+    with tls.wrap_socket(c, server_side=True) as t:
         try:
-            line = first_line(c)
-            proxy_lines.append(line)
-            if "test.example/redir" in line:
-                c.sendall(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.2:8081/redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            elif "test.example/page" in line:
-                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(PAGE) + PAGE)
-            elif "test.example/ok-" in line:
-                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-            else:
-                c.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-        finally:
-            c.close()
+            line = t.recv(8192).split(b"\r\n")[0].decode(errors="replace")
+        except OSError:  # a spare preconnected tunnel
+            return
+        proxy_lines.append(line)
+        if "/redir " in line:
+            t.sendall(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.2:8081/redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        elif "/page " in line:
+            t.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(PAGE) + PAGE)
+        else:
+            t.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
 
 async def main():
-    threading.Thread(target=serve_direct, daemon=True).start()
-    threading.Thread(target=serve_proxy, daemon=True).start()
-    time.sleep(0.3)
-    b = await uc.start(headless=False, browser_args=proxy_args())
+    listen(("0.0.0.0", 8081), direct)
+    listen(("127.0.0.1", 3128), proxy)
+    # the certificate flag is for the test site's own certificate only
+    b = await uc.start(headless=False, browser_args=proxy_args() + ["--ignore-certificate-errors"])
+    out, navs = {}, {}
     try:
-        tab = await b.get("http://test.example/page")  # a public page, as Autotrader is
+        tab = await b.get("https://test.example/page")  # a public https page, as Autotrader is
         await asyncio.sleep(7)
+        out = json.loads(await tab.evaluate("JSON.stringify(window.out)"))
+        for path, host in (("nav-ip", "127.0.0.1"), ("nav2", "127.0.0.2"), ("nav-any", "0.0.0.0")):
+            await tab.get("https://test.example/page")
+            await asyncio.sleep(1)
+            await tab.evaluate(f"location.href = 'http://{host}:8081/{path}'; 1")
+            await asyncio.sleep(2)
     finally:
         b.stop()
-    print(json.dumps({"direct": direct_hits, "proxy": proxy_lines, "args": proxy_args()}))
+    print(json.dumps({"direct": direct_hits, "tcp_only": len(tcp_only), "proxy": proxy_lines, "out": out,
+                      "errors": [e for e in errors if "8081" in e], "args": proxy_args()}))
 
 asyncio.run(main())
 """
@@ -941,38 +969,54 @@ def set_policy(body, extra=None):
                 f.write("{}")
 
 
-def run_chrome_script(name, script, env_extra, timeout=90):
+def run_chrome_script(name, script, *args, timeout=120):
     env = dict(os.environ, DISPLAY=":97", SCRAPER_PROXY="http://127.0.0.1:3128",
-               TMPDIR=WORK, XDG_CACHE_HOME=WORK, XDG_CONFIG_HOME=WORK, **env_extra)
-    res = subprocess.run([sys.executable, "-u", script], env=env, capture_output=True, text=True, timeout=timeout, cwd=WORK)
+               TMPDIR=WORK, XDG_CACHE_HOME=WORK, XDG_CONFIG_HOME=WORK)
+    res = subprocess.run([sys.executable, "-u", script, *args], env=env, capture_output=True, text=True, timeout=timeout, cwd=WORK)
     last = [l for l in res.stdout.splitlines() if l.startswith("{")]
     check(last, f"{name}: no result: {res.stdout[-300:]} {res.stderr[-500:]}")
     return json.loads(last[-1]) if last else None
 
 
-@case("q browser boundary (real Chrome via nodriver): with the runner's policy a public page reaches no loopback address directly (img, fetch GET/POST, iframe, WebSocket, redirect, navigation; 127.0.0.1, 127.0.0.2, 127.0.0.11, 0.0.0.0, localhost) and its own proxied loads still work; without the policy all go direct")
+@case("q browser boundary (real Chrome via nodriver, public https page): with the runner's policy Chrome denies loopback and local access and sends no request to loopback by img, fetch, iframe, WebSocket, redirect or navigation, while the page's own proxied loads work; same override with access allowed instead of denied, they all go out")
 def _():
     script = write("boundary.py", BOUNDARY_JS)
+    cert, key = os.path.join(WORK, "t.crt"), os.path.join(WORK, "t.key")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=test.example",
+                    "-addext", "subjectAltName=DNS:test.example", "-keyout", key, "-out", cert], check=True, capture_output=True)
     xvfb = subprocess.Popen(["Xvfb", ":97", "-screen", "0", "1280x800x24", "-nolisten", "tcp"],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    policy = open(POLICY_SRC).read()
+    policy = json.load(open(POLICY_SRC))
+    # the control keeps the proxy-as-public override and only turns the denials into permissions
+    control = {"LocalNetworkAccessIpAddressSpaceOverrides": policy["LocalNetworkAccessIpAddressSpaceOverrides"],
+               "LoopbackNetworkAllowedForUrls": ["*"], "LocalNetworkAllowedForUrls": ["*"]}
+    nolna = dict(policy, **{"LoopbackNetworkBlockedForUrls": [], "LocalNetworkBlockedForUrls": []})
     try:
         time.sleep(1.5)
         results = {}
-        for name, body in (("runner", policy), ("control", None)):
-            set_policy(body)
-            results[name] = run_chrome_script(name, script, {}) or {"direct": ["?"], "proxy": [], "args": []}
-            print(f"  {name}: direct {[l.split()[1] for l in results[name]['direct'] if ' ' in l]}", flush=True)
+        for name, body in (("runner", policy), ("control", control), ("denials-removed", nolna)):
+            set_policy(json.dumps(body))
+            got = run_chrome_script(name, script, cert, key)
+            results[name] = got
+            print(f"  {name}: direct {[l.split()[1] for l in got['direct'] if ' ' in l]} tcp-only {got['tcp_only']} {got['out']}", flush=True)
+            check(got["out"].get("secure") is True, f"{name}: not a secure context: {got['out']}")
+            check(got["errors"] == [], f"{name}: direct server errors {got['errors']}")
         run, ctl = results["runner"], results["control"]
         check(not any("--proxy-bypass-list" in a for a in run["args"]), f"runner args {run['args']}")
-        check(run["direct"] == [], f"runner: direct hits {run['direct']}")
+        check(run["direct"] == [], f"runner: direct requests {run['direct']}")
+        check(run["out"]["perm"] == {"loopback-network": "denied", "local-network": "denied"}, f"runner permissions {run['out']['perm']}")
+        check(run["out"]["fetches"] == {"ip": "rejected", "ip2": "rejected", "own": "ok"}, f"runner fetches {run['out']['fetches']}")
         proxied = " ".join(run["proxy"])
-        for want in ("test.example/page", "test.example/ok-img", "test.example/ok-js", "test.example/ok-fetch", "test.example/redir"):
+        for want in ("/page ", "/ok-img ", "/ok-js ", "/ok-fetch ", "/redir "):
             check(want in proxied, f"runner: {want} not loaded through the proxy: {run['proxy']}")
-        got = " ".join(ctl["direct"])
-        for want in ("/img-ip ", "/img-name", "/img-ip2", "/img-dns", "/img-any", "/frame2", "/frame-name", "/fetch-ip ",
-                     "/fetch-ip2", "/ws ", "/ws2", "/redirected", "/nav2"):
-            check(want in got + " ", f"control: {want.strip()} not seen directly: {ctl['direct']}")
+        sent = " ".join(ctl["direct"])
+        for want in ("/img-ip ", "/img-name ", "/img-ip2 ", "/img-dns ", "/frame2 ", "/frame-name ", "/fetch-ip ",
+                     "/fetch-ip2 ", "/ws ", "/ws2 ", "/redirected ", "/nav-ip ", "/nav2 ", "/nav-any "):
+            check(want in sent, f"control: {want.strip()} not sent: {ctl['direct']}")
+        check(ctl["out"]["perm"].get("loopback-network") == "granted", f"control permissions {ctl['out']['perm']}")
+        # without the two denials Chrome would ask: the runner's "denied" comes from them
+        check(results["denials-removed"]["out"]["perm"].get("loopback-network") == "prompt",
+              f"denials removed: permissions {results['denials-removed']['out']['perm']}")
     finally:
         set_policy(None)
         xvfb.terminate()
@@ -980,14 +1024,12 @@ def _():
 
 
 PROFILE_JS = r"""
-import asyncio, importlib.util, json, os, socket, sys, threading, time
+import asyncio, importlib.util, json, socket, sys, threading
 sys.path.insert(0, "/app/scripts")
-from proxy_args import proxy_args
 spec = importlib.util.spec_from_file_location("atf", "/app/scripts/autotrader-fetch.py")
 atf = importlib.util.module_from_spec(spec); spec.loader.exec_module(atf)
-import nodriver as uc
+cookies = []
 
-lines = []
 def serve_proxy():
     s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind(("127.0.0.1", 3128)); s.listen(50)
@@ -996,7 +1038,7 @@ def serve_proxy():
         try:
             req = c.recv(8192).decode(errors="replace")
             if "test.example/page" in req.split("\r\n")[0]:
-                lines.append([h for h in req.split("\r\n") if h.lower().startswith("cookie:")])
+                cookies.append([h for h in req.split("\r\n") if h.lower().startswith("cookie:")])
                 body = b"<html><body>ok</body></html>"
                 c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: kept=1; Max-Age=86400; Path=/\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(body) + body)
             else:
@@ -1004,36 +1046,19 @@ def serve_proxy():
         finally:
             c.close()
 
-async def once(path):
-    b = await uc.start(headless=False, browser_args=proxy_args(), user_data_dir=atf.prepare_profile(path))
-    try:
-        await b.get("http://test.example/page")
-        await asyncio.sleep(3)
-    finally:
-        b.stop()
-        await asyncio.sleep(2)
+async def short_run(browser, cdp, years, max_pages):  # a blocked run: one page, then exit 2
+    await browser.get("http://test.example/page")
+    await asyncio.sleep(2)
+    return 2
 
-async def main():
-    threading.Thread(target=serve_proxy, daemon=True).start()
-    time.sleep(0.3)
-    path = sys.argv[1]
-    await once(path)
-    # what an earlier container leaves behind: a lock naming another host, and caches
-    lock = os.path.join(path, "SingletonLock")
-    if os.path.lexists(lock):
-        os.unlink(lock)  # Chrome's own lock from the first run (it is left behind when Chrome is stopped)
-    os.symlink("other-container-123", lock)
-    os.makedirs(os.path.join(path, "Default", "Cache", "x"), exist_ok=True)
-    await once(path)
-    print(json.dumps({"cookies": lines, "lock": os.path.lexists(os.path.join(path, "SingletonLock")),
-                      "cache": os.path.exists(os.path.join(path, "Default", "Cache", "x")),
-                      "kept": os.path.isdir(path)}))
-
-asyncio.run(main())
+atf.run = short_run
+threading.Thread(target=serve_proxy, daemon=True).start()
+code = asyncio.run(atf.main(["x", "--profile-dir", sys.argv[1]]))  # the fetcher's own start and shutdown
+print(json.dumps({"cookies": cookies, "code": code}), flush=True)
 """
 
 
-@case("r kept profile: the runner passes --profile-dir /profile/chrome; a cookie set in one Chrome run is sent in the next; a stale lock from another host and the caches are cleared; the profile stays")
+@case("r kept profile: the runner passes --profile-dir /profile/chrome; a cookie set in a short run through the fetcher's own shutdown, with the group killed at once as the runner does, is sent in the next; a stale lock from another host and the caches are cleared; the profile stays")
 def _():
     import importlib.util
     spec = importlib.util.spec_from_file_location("atr", RUNNER)
@@ -1050,19 +1075,40 @@ def _():
     path = os.path.join(WORK, "kept-profile")
     xvfb = subprocess.Popen(["Xvfb", ":97", "-screen", "0", "1280x800x24", "-nolisten", "tcp"],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def once(label):
+        p = subprocess.Popen([sys.executable, "-u", script, path], start_new_session=True, cwd=WORK, text=True,
+                             env=dict(os.environ, DISPLAY=":97", SCRAPER_PROXY="http://127.0.0.1:3128"),
+                             stdout=open(os.path.join(WORK, label), "w"), stderr=subprocess.STDOUT)
+        try:
+            p.wait(60)
+        finally:
+            try:  # the runner kills what is left of the group as soon as the fetcher has exited
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        text = open(os.path.join(WORK, label)).read()
+        last = [l for l in text.splitlines() if l.startswith("{")]
+        check(last, f"{label}: no result: {text[-600:]}")
+        out = json.loads(last[-1])
+        check(out["code"] == 2, f"{label}: exit code {out['code']}")
+        return out["cookies"]
+
     try:
         time.sleep(1.5)
-        res = subprocess.run([sys.executable, "-u", script, path], env=dict(os.environ, DISPLAY=":97", SCRAPER_PROXY="http://127.0.0.1:3128"),
-                             capture_output=True, text=True, timeout=120, cwd=WORK)
-        last = [l for l in res.stdout.splitlines() if l.startswith("{")]
-        check(last, f"no result: {res.stdout[-300:]} {res.stderr[-600:]}")
-        if last:
-            out = json.loads(last[-1])
-            check(len(out["cookies"]) == 2, f"page loads {out['cookies']}")
-            check(out["cookies"][:1] == [[]], f"first run sent a cookie: {out['cookies']}")
-            check(any("kept=1" in h for h in (out["cookies"][1:2] or [[]])[0]), f"second run did not send the cookie: {out['cookies']}")
-            check(not out["cache"], "cache not cleared")
-            check(out["kept"], "profile removed")
+        first = once("run1")
+        check(first == [[]], f"first run sent a cookie: {first}")
+        # what an earlier container leaves behind: a lock naming another host, and caches
+        lock = os.path.join(path, "SingletonLock")
+        if os.path.lexists(lock):
+            os.unlink(lock)
+        os.symlink("other-container-123", lock)
+        stale = os.path.join(path, "Default", "Cache", "x")
+        os.makedirs(stale, exist_ok=True)
+        second = once("run2")
+        check(len(second) == 1 and any("kept=1" in h for h in second[0]), f"second run did not send the cookie: {second}")
+        check(not os.path.exists(stale), "cache not cleared")
+        check(os.path.isdir(path), "profile removed")
     finally:
         xvfb.terminate()
         xvfb.wait()
