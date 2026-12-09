@@ -927,7 +927,7 @@ def set_policy(body):
 NO_LNA = ["--disable-features=LocalNetworkAccessChecks,PrivateNetworkAccessRespectPreflightResults,BlockInsecurePrivateNetworkRequests"]
 
 
-@case("q browser boundary (real Chrome via nodriver): from a public page, the runner's Chrome makes no direct loopback or link-local connection (img, fetch, iframe, WebSocket, redirect, navigation); without the policy and local-network checks it does")
+@case("q browser boundary (real Chrome via nodriver): from a public page the runner's policy stops loopback iframes, WebSockets and navigations; simple subresource loads (img, fetch, redirected img) still connect directly (residual R2); without the policy all of them do")
 def _():
     script = write("boundary.py", BOUNDARY_JS)
     xvfb = subprocess.Popen(["Xvfb", ":97", "-screen", "0", "1280x800x24", "-nolisten", "tcp"],
@@ -948,17 +948,23 @@ def _():
         for name in ("runner", "policy-only", "control"):
             check(any("test.example/page" in l for l in results[name]["proxy"]), f"{name}: page not loaded via the proxy")
         check(not any("--proxy-bypass-list" in a for a in results["runner"]["args"]), f"runner args {results['runner']['args']}")
-        check(results["runner"]["direct"] == [], f"runner: direct hits {results['runner']['direct']}")
-        pol = " ".join(results["policy-only"]["direct"])
-        for blocked in ("/img-ip ", "/img-name", "/fetch-ip", "/frame", "/ws", "/redirected", "/nav"):
-            check(blocked not in pol, f"policy-only: {blocked.strip()} went direct: {results['policy-only']['direct']}")
+        # R2: Chrome connects directly to loopback for simple subresources; the policy blocks frames, WebSockets
+        # and navigations. Pin both sides so a change in Chrome's behaviour shows up here.
+        r2 = {"/img-ip ", "/img-name", "/img-ip2", "/fetch-ip", "/redirected"}
+        for name in ("runner", "policy-only"):
+            got = " ".join(results[name]["direct"])
+            for blocked in ("/frame", "/ws", "/nav"):
+                check(blocked not in got, f"{name}: {blocked} went direct: {results[name]['direct']}")
+            extra = [l for l in results[name]["direct"] if not any(k in l + " " for k in r2)]
+            check(not extra, f"{name}: unexpected direct hits {extra}")
         ctl = " ".join(results["control"]["direct"])
-        for want in ("/img-ip ", "/img-name", "/nav"):
+        for want in ("/img-ip ", "/img-name", "/frame", "/ws", "/nav"):
             check(want in ctl, f"control: {want.strip()} not seen directly: {results['control']['direct']}")
     finally:
         set_policy(None)
         xvfb.terminate()
         xvfb.wait()
+
 
 if __name__ == "__main__":
     only = sys.argv[1:]
