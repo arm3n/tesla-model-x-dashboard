@@ -308,6 +308,10 @@ class Run:
                 log(f"process group {pgid} still present after SIGKILL")
         if lease_task is not None:
             lease_task.cancel()
+            try:  # let its pending read unwind, so finish() can read the stream after X
+                await lease_task
+            except (asyncio.CancelledError, Exception):
+                pass
         # 2./3. Pipes: only waited for while the client is there; otherwise dropped at once.
         complete = True
         if pipes:
@@ -346,11 +350,14 @@ class Run:
             return
         try:
             async with self.lock:
+                # high-water 0: drain() returns only once every byte, X included, left Python's buffer
+                self.writer.transport.set_write_buffer_limits(0)
                 self.writer.write(b"X %d\n" % code)
                 await asyncio.wait_for(self.writer.drain(), FLUSH_S)
         except Exception:
             self.mark_gone()
             return
+        discarded, eof, error = 0, False, ""
         try:
             if self.writer.can_write_eof():
                 self.writer.write_eof()
@@ -359,9 +366,14 @@ class Run:
                 left = end - time.monotonic()
                 data = await asyncio.wait_for(self.reader.read(4096), max(left, 0.01))
                 if not data:
+                    eof = True
                     break
-        except Exception:
+                discarded += len(data)
+        except asyncio.TimeoutError:
             pass
+        except Exception as e:
+            error = type(e).__name__
+        log(f"after X {code}: discarded {discarded} bytes, eof={eof}" + (f", error={error}" if error else ""))
         try:
             self.writer.close()
         except Exception:

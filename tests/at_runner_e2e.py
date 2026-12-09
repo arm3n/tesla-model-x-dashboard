@@ -71,7 +71,10 @@ STUB_NC = write("stub_nc.py", """
     # STUB_FREEZE_UP=1 (default) also stops client->server bytes (a silent partition);
     # 0 freezes only the server->client direction (a slow reader; heartbeats still flow).
     # STUB_RCVBUF=n sets a small receive buffer so the server's sends block early.
-    import os, socket, sys, threading, time
+    # STUB_IGNORE_TERM=1: ignore SIGTERM (only SIGKILL stops it). STUB_HOLD_ON_EOF=1: keep running after stdin EOF.
+    import os, signal, socket, sys, threading, time
+    if os.environ.get("STUB_IGNORE_TERM") == "1":
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     host, port = sys.argv[1], int(sys.argv[2])
     s = socket.socket()
     rcvbuf = int(os.environ.get("STUB_RCVBUF", "0"))
@@ -95,6 +98,8 @@ STUB_NC = write("stub_nc.py", """
                 s.sendall(d)
         except OSError:
             pass
+        if os.environ.get("STUB_HOLD_ON_EOF") == "1":  # a connector slow to stop: stdin EOF does not end it
+            return
         done.set()
     def down():
         got = 0
@@ -424,19 +429,24 @@ def _():
                 s.sendall(payload)
             s.settimeout(10)
             t = time.monotonic()
+            data = b""
             try:
-                data = s.recv(100)
+                while True:  # read to EOF
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
             except ConnectionResetError:
-                data = b""
+                pass
             s.close()
             if payload.startswith(b"RUN autotrader\n"):
                 # a valid handshake followed by a non-heartbeat byte: the run is cancelled, no X
-                check(b"X " not in data, f"X after bad bytes: {data!r}")
+                check(b"\nX " not in b"\n" + data, f"X after bad bytes: {data[-80:]!r}")
                 return  # that consumed the run; the runner exits
             check(data == b"", f"{payload[:10]!r}: got {data!r}")
             if wait:
                 check(time.monotonic() - t <= wait, "slow first line not closed in time")
-        check(r.poll() is None, "runner exited")
+            check(r.poll() is None, "runner exited after a rejected first line")
     finally:
         stop(r)
 
@@ -730,6 +740,98 @@ def _():
             check(wait_exit(r, 10) and r.returncode == 0, "runner exit")
         finally:
             stop(r)
+
+
+@case("p2 heartbeats after X are read and discarded until the client's EOF: X arrives, no reset, runner logs the discard")
+def _():
+    for _ in range(3):
+        port = next(PORTS)
+        r = start_runner(port, "slow_ok")
+        try:
+            s = socket.create_connection(("127.0.0.1", port))
+            s.sendall(b"RUN autotrader\n")
+            got_x = threading.Event()
+            stop_beat = threading.Event()
+
+            def beat():
+                while not stop_beat.is_set():
+                    try:
+                        s.sendall(b"H\n")
+                    except OSError:
+                        return
+                    time.sleep(0.05)
+            threading.Thread(target=beat, daemon=True).start()
+            data = b""
+            s.settimeout(30)
+            try:
+                while True:
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+                    if data.endswith(b"X 0\n"):
+                        got_x.set()
+            except ConnectionResetError:
+                raise AssertionError(f"reset; got {data[-80:]!r}")
+            check(data.endswith(b"X 0\n"), f"no X 0: {data[-80:]!r}")
+            time.sleep(0.5)  # keep heartbeating after X, as remote-run.py's connector may
+            stop_beat.set()
+            s.shutdown(socket.SHUT_WR)
+            s.close()
+            check(wait_exit(r, 10) and r.returncode == 0, "runner exit")
+            log = runner_log(r)
+            line = [l for l in log.splitlines() if "after X 0:" in l]
+            check(line and "eof=True" in line[-1] and "error" not in line[-1], f"runner log: {log[-400:]}")
+            n = int(line[-1].split("discarded ")[1].split()[0])
+            check(n > 0, f"nothing discarded: {line[-1]}")
+        finally:
+            stop(r)
+
+
+def children(pid):
+    out = []
+    for d in os.listdir("/proc"):
+        if d.isdigit():
+            try:
+                with open(f"/proc/{d}/stat") as f:
+                    if int(f.read().rsplit(")", 1)[1].split()[1]) == pid:
+                        out.append(int(d))
+            except (OSError, IndexError, ValueError):
+                pass
+    return out
+
+
+@case("s2 two SIGTERMs, back to back (as killProcessTree sends) or the second during cleanup: client exits 1 'stopped', connector reaped")
+def _():
+    # "group": like process-util.ts (group, then leader). "leader": both signals to the client
+    # only, so the connector is stopped by the client's own cleanup, not by the signal.
+    # "late": the connector ignores SIGTERM, so the client's cleanup is still waiting to SIGKILL
+    # it when the second SIGTERM arrives 0.5 s later; the client must finish that cleanup.
+    for how in ("group", "leader", "late", "late"):
+        port = next(PORTS)
+        r = start_runner(port, "hang")
+        c = None
+        try:
+            c = client(port, new_session=True,
+                       extra={"STUB_IGNORE_TERM": "1", "STUB_HOLD_ON_EOF": "1"} if how == "late" else None)
+            time.sleep(1.5)
+            kids = children(c.pid)
+            check(kids, "no connector child")
+            if how == "group":
+                os.killpg(c.pid, signal.SIGTERM)
+            else:
+                os.kill(c.pid, signal.SIGTERM)
+            if how == "late":
+                time.sleep(0.5)
+            os.kill(c.pid, signal.SIGTERM)
+            code, out, err = finish(c, timeout=15)
+            check(code == 1 and "remote runner: stopped" in err, f"exit {code} {err[-200:]}")
+            check(all(gone(k) for k in kids), f"connector left: {kids}")
+            check(wait_exit(r, 15), "runner did not exit")
+        finally:
+            stop(r)
+            if c:
+                stop(c)
 
 
 BOUNDARY_JS = r"""

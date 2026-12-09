@@ -118,19 +118,26 @@ async def stop_nc(proc):
         proc.stdin.close()
     except Exception:
         pass
+    # asyncio's Process.wait() also waits for the pipes to close; returncode is set at exit,
+    # so poll it instead, with a bound at each step.
+    async def exited(timeout):
+        end = loop_time() + timeout
+        while proc.returncode is None and loop_time() < end:
+            await asyncio.sleep(0.05)
+        return proc.returncode is not None
+
+    loop_time = asyncio.get_running_loop().time
     if proc.returncode is None:
         try:
             proc.terminate()
         except ProcessLookupError:
             pass
-        try:
-            await asyncio.wait_for(proc.wait(), 2)
-        except asyncio.TimeoutError:
+        if not await exited(2):
             try:
                 proc.kill()
             except ProcessLookupError:
                 pass
-            await proc.wait()
+            await exited(2)
 
 
 async def main():
@@ -143,8 +150,15 @@ async def main():
         return 1
     task = asyncio.current_task()
     loop = asyncio.get_running_loop()
+    stopping = []
+
+    def on_signal():  # the first SIGTERM/SIGINT cancels the relay; later ones are ignored
+        if not stopping:
+            stopping.append(True)
+            task.cancel()
+
     for sig in (signal.SIGTERM, signal.SIGINT):
-        loop.add_signal_handler(sig, task.cancel)
+        loop.add_signal_handler(sig, on_signal)
     try:
         return await relay(proc)
     except Failure as f:
@@ -154,8 +168,7 @@ async def main():
         print("[Autotrader] remote runner: stopped", file=sys.stderr, flush=True)
         return 1
     finally:
-        for sig in (signal.SIGTERM, signal.SIGINT):  # a second signal must not cut the cleanup short
-            loop.remove_signal_handler(sig)
+        stopping.append(True)  # a signal during cleanup must not cut it short (handlers stay installed)
         await stop_nc(proc)
 
 
