@@ -30,7 +30,7 @@ describe("proxy_args.py", () => {
     const r = run("http://127.0.0.1:3128");
     expect(r.args).toEqual([
       "--proxy-server=http://127.0.0.1:3128",
-      "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
+      "--webrtc-ip-handling-policy=disable_non_proxied_udp",
     ]);
     expect(r.err).toBe("");
   });
@@ -40,6 +40,7 @@ describe("proxy_args.py", () => {
       "http://10.0.0.5:3128", "http://localhost:3128", "https://127.0.0.1:3128", "socks5://127.0.0.1:1080",
       "http://127.0.0.1", "http://127.0.0.1:0", "http://127.0.0.1:99999", "http://127.0.0.1:3128/",
       "http://user:pw@127.0.0.1:3128", " http://127.0.0.1:3128",
+      "http://127.0.0.1:3128\n", "http://127.0.0.1:03128",
     ]) {
       const r = run(v);
       expect(r.code).toBe(0);

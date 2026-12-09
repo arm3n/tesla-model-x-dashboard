@@ -11,7 +11,7 @@ import os
 import re
 import sys
 
-_LOCAL = re.compile(r"^http://127\.0\.0\.1:([0-9]{1,5})$")
+_LOCAL = re.compile(r"\Ahttp://127\.0\.0\.1:([1-9][0-9]{0,4})\Z")
 
 
 def proxy_args(env=None):
@@ -22,7 +22,7 @@ def proxy_args(env=None):
     if not m or not 1 <= int(m.group(1)) <= 65535:
         print("[proxy] SCRAPER_PROXY ignored: not an http://127.0.0.1:<port> address", file=sys.stderr)
         return []
-    return ["--proxy-server=" + value, "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"]
+    return ["--proxy-server=" + value, "--webrtc-ip-handling-policy=disable_non_proxied_udp"]
 
 
 if __name__ == "__main__":
