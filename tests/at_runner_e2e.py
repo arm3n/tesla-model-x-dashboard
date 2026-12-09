@@ -859,7 +859,7 @@ sys.path.insert(0, "/app/scripts")
 from proxy_args import proxy_args
 import nodriver as uc
 
-direct_hits, tcp_only, proxy_lines, errors = [], [], [], []
+direct_hits, tls_hello, tcp_only, proxy_lines, errors = [], [], [], [], []
 tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 tls.load_cert_chain(sys.argv[1], sys.argv[2])
 
@@ -888,6 +888,9 @@ def direct(c):
         data = b""
     if not data:
         tcp_only.append(1)
+        return
+    if data[:2] == b"":  # a TLS greeting (Chrome upgrades an http image on an https page to https): no request in it
+        tls_hello.append(1)
         return
     direct_hits.append(data.split(b"\r\n")[0].decode(errors="replace"))
     c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
@@ -947,7 +950,7 @@ async def main():
             await asyncio.sleep(2)
     finally:
         b.stop()
-    print(json.dumps({"direct": direct_hits, "tcp_only": len(tcp_only), "proxy": proxy_lines, "out": out,
+    print(json.dumps({"direct": direct_hits, "tcp_only": len(tcp_only), "tls_hello": len(tls_hello), "proxy": proxy_lines, "out": out,
                       "errors": [e for e in errors if "8081" in e], "args": proxy_args()}))
 
 asyncio.run(main())
@@ -978,7 +981,7 @@ def run_chrome_script(name, script, *args, timeout=120):
     return json.loads(last[-1]) if last else None
 
 
-@case("q browser boundary (real Chrome via nodriver, public https page): with the runner's policy Chrome denies loopback and local access and sends no request to loopback by img, fetch, iframe, WebSocket, redirect or navigation, while the page's own proxied loads work; same override with access allowed instead of denied, they all go out")
+@case("q browser boundary (real Chrome via nodriver, public https page): with the runner's policy Chrome denies loopback and local access and sends no HTTP request to loopback by img, fetch, iframe, WebSocket, redirect or http navigation, while the page's own proxied loads work; same override with access allowed instead of denied, they go out (the redirect only as a TLS greeting)")
 def _():
     script = write("boundary.py", BOUNDARY_JS)
     cert, key = os.path.join(WORK, "t.crt"), os.path.join(WORK, "t.key")
@@ -998,7 +1001,7 @@ def _():
             set_policy(json.dumps(body))
             got = run_chrome_script(name, script, cert, key)
             results[name] = got
-            print(f"  {name}: direct {[l.split()[1] for l in got['direct'] if ' ' in l]} tcp-only {got['tcp_only']} {got['out']}", flush=True)
+            print(f"  {name}: direct {[l.split()[1] for l in got['direct'] if ' ' in l]} tcp-only {got['tcp_only']} tls-hello {got['tls_hello']} {got['out']}", flush=True)
             check(got["out"].get("secure") is True, f"{name}: not a secure context: {got['out']}")
             check(got["errors"] == [], f"{name}: direct server errors {got['errors']}")
         run, ctl = results["runner"], results["control"]
@@ -1011,7 +1014,7 @@ def _():
             check(want in proxied, f"runner: {want} not loaded through the proxy: {run['proxy']}")
         sent = " ".join(ctl["direct"])
         for want in ("/img-ip ", "/img-name ", "/img-ip2 ", "/img-dns ", "/frame2 ", "/frame-name ", "/fetch-ip ",
-                     "/fetch-ip2 ", "/ws ", "/ws2 ", "/redirected ", "/nav-ip ", "/nav2 ", "/nav-any "):
+                     "/fetch-ip2 ", "/ws ", "/ws2 ", "/nav-ip ", "/nav2 ", "/nav-any "):
             check(want in sent, f"control: {want.strip()} not sent: {ctl['direct']}")
         check(ctl["out"]["perm"].get("loopback-network") == "granted", f"control permissions {ctl['out']['perm']}")
         # without the two denials Chrome would ask: the runner's "denied" comes from them

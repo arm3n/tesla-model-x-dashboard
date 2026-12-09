@@ -16,7 +16,7 @@ environment; Chrome goes through Squid (SCRAPER_PROXY, checked at start). A mana
 Chrome policy (docker/at-runner-chrome-policy.json, installed by docker/at-runner.sh,
 checked at start) classes the proxy address as public and blocks every page request
 to loopback or local-network addresses (Local Network Access; Chrome may still open
-the TCP connection first, but sends no request), and blocks plain-http navigations
+the TCP connection or send a TLS greeting first, but sends no HTTP request), and blocks plain-http navigations
 and the listed local hosts. The fetcher keeps its Chrome profile on the
 /profile volume (checked at start), so cookies carry over between runs. A run ends on the fetcher's exit,
 a lost client (EOF, any byte other than a heartbeat, no byte for 30 s, a write
