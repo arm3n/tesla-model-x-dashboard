@@ -10,6 +10,7 @@ arguments. Prints one line per case and exits non-zero on any failure.
 """
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -693,24 +694,31 @@ def _():
         stop(r)
 
 
-@case("n proxy guard: missing or different SCRAPER_PROXY / AT_RUNNER_BYPASS_LOOPBACK -> exit 2; exact values start")
+@case("n start guard: SCRAPER_PROXY missing or different, or the Chrome policy missing, empty or different -> exit 2; exact proxy and policy start")
 def _():
     base = {"PATH": os.environ["PATH"], "HOME": "/root"}
-    for extra in ({}, {"SCRAPER_PROXY": "http://127.0.0.1:3128"}, {"AT_RUNNER_BYPASS_LOOPBACK": "1"},
-                  {"SCRAPER_PROXY": "http://127.0.0.1:3129", "AT_RUNNER_BYPASS_LOOPBACK": "1"},
-                  {"SCRAPER_PROXY": "http://127.0.0.1:3128", "AT_RUNNER_BYPASS_LOOPBACK": "0"}):
-        res = subprocess.run([sys.executable, RUNNER], env=dict(base, **extra), capture_output=True, text=True, timeout=30)
-        check(res.returncode == 2 and "refusing to start" in res.stdout, f"{extra}: {res.returncode} {res.stdout[-200:]}")
-    # the exact values pass the guard and read the years from model-years.ts; port 3129 is free here
-    p = subprocess.Popen([sys.executable, "-u", RUNNER], env=dict(base, SCRAPER_PROXY="http://127.0.0.1:3128", AT_RUNNER_BYPASS_LOOPBACK="1"),
-                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    good = {"SCRAPER_PROXY": "http://127.0.0.1:3128"}
+    policy = open(POLICY_SRC).read()
     try:
-        line = p.stdout.readline().decode()
-        check("listening on 127.0.0.1:3129 (years 20" in line, line)
-        p.send_signal(signal.SIGTERM)
-        check(wait_exit(p, 10) and p.returncode == 0, f"exit {p.returncode}")
+        for extra, body in (({}, policy), ({"SCRAPER_PROXY": "http://127.0.0.1:3129"}, policy),
+                            ({"SCRAPER_PROXY": "http://127.0.0.1:3128/"}, policy),
+                            (good, None), (good, ""), (good, "{}"), (good, '{"URLBlocklist": ["localhost"]}')):
+            set_policy(body)
+            res = subprocess.run([sys.executable, RUNNER], env=dict(base, **extra), capture_output=True, text=True, timeout=30)
+            check(res.returncode == 2 and "refusing to start" in res.stdout, f"{extra} policy={body!r:.40}: {res.returncode} {res.stdout[-200:]}")
+        # the exact proxy and policy pass the guard and read the years from model-years.ts; port 3129 is free here
+        set_policy(policy)
+        p = subprocess.Popen([sys.executable, "-u", RUNNER], env=dict(base, **good),
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        try:
+            line = p.stdout.readline().decode()
+            check("listening on 127.0.0.1:3129 (years 20" in line, line)
+            p.send_signal(signal.SIGTERM)
+            check(wait_exit(p, 10) and p.returncode == 0, f"exit {p.returncode}")
+        finally:
+            stop(p)
     finally:
-        stop(p)
+        set_policy(None)
 
 
 @case("o container hardening in effect: no capabilities, no_new_privs, read-only root")
@@ -842,40 +850,44 @@ import nodriver as uc
 
 direct_hits, proxy_lines = [], []
 
+def first_line(c):
+    return c.recv(4096).split(b"\r\n")[0].decode(errors="replace")
+
 def serve_direct():
+    # every loopback address (127.0.0.1, 127.0.0.2, localhost) lands here; any hit is a direct connection
     s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s.bind(("127.0.0.1", 8081)); s.listen(50)
+    s.bind(("0.0.0.0", 8081)); s.listen(50)
     while True:
         c, _ = s.accept()
         try:
-            line = c.recv(4096).split(b"\r\n")[0].decode(errors="replace")
-            direct_hits.append(line)
-            if " /page " in line:
-                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(PAGE) + PAGE)
-            else:
-                c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            direct_hits.append(first_line(c))
+            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
         finally:
             c.close()
 
 PAGE = b'''<html><head><title>boundary</title></head><body>
-<img src="http://127.0.0.1:8081/img-ip"><img src="http://localhost:8081/img-name"><img src="http://169.254.1.1/img-ll">
+<img src="http://127.0.0.1:8081/img-ip"><img src="http://localhost:8081/img-name"><img src="http://127.0.0.2:8081/img-ip2">
+<img src="http://169.254.169.254/img-ll">
+<iframe src="http://127.0.0.1:8081/frame"></iframe>
 <script>
 fetch("http://127.0.0.1:8081/fetch-ip").catch(()=>{});
+try { new WebSocket("ws://127.0.0.1:8081/ws"); } catch (e) {}
 var r = new Image(); r.src = "http://test.example/redir";  // no-cors: the redirect is followed
-setTimeout(()=>{document.title="done"}, 3000);
+setTimeout(()=>{ location.href = "http://127.0.0.1:8081/nav"; }, 2500);
 </script></body></html>'''
 
 def serve_proxy():
+    # stands in for Squid: serves the public test page and a redirect to loopback
     s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind(("127.0.0.1", 3128)); s.listen(50)
     while True:
         c, _ = s.accept()
         try:
-            line = c.recv(4096).split(b"\r\n")[0].decode(errors="replace")
+            line = first_line(c)
             proxy_lines.append(line)
             if "test.example/redir" in line:
                 c.sendall(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:8081/redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            elif "8081/page " in line:
+            elif "test.example/page" in line:
                 c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\nConnection: close\r\n\r\n" % len(PAGE) + PAGE)
             else:
                 c.sendall(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
@@ -886,51 +898,67 @@ async def main():
     threading.Thread(target=serve_direct, daemon=True).start()
     threading.Thread(target=serve_proxy, daemon=True).start()
     time.sleep(0.3)
-    # Test-only: switch off Chrome's local-network-access blocking so a loopback request is never
-    # suppressed before it is sent; any request Chrome does send must then go to the proxy.
-    extra = ["--disable-features=LocalNetworkAccessChecks,PrivateNetworkAccessRespectPreflightResults,BlockInsecurePrivateNetworkRequests"]
+    extra = json.loads(os.environ.get("BOUNDARY_EXTRA", "[]"))
     b = await uc.start(headless=False, browser_args=proxy_args() + extra)
     try:
-        # a loopback page: Chrome's local-network rules never stop its loopback subrequests
-        tab = await b.get("http://127.0.0.1:8081/page")
-        await asyncio.sleep(5)
+        tab = await b.get("http://test.example/page")  # a public page, as Autotrader is
+        await asyncio.sleep(7)
     finally:
         b.stop()
-    print(json.dumps({"direct": direct_hits, "proxy": proxy_lines, "args": proxy_args()}))
+    print(json.dumps({"direct": direct_hits, "proxy": proxy_lines, "args": proxy_args() + extra}))
 
 asyncio.run(main())
 """
 
+POLICY_DIR = "/tmp/chrome-policy"
+POLICY_SRC = f"{APP}/docker/at-runner-chrome-policy.json"
 
-@case("q browser boundary (real Chrome via nodriver): with the runner's arguments loopback, localhost, link-local and a redirect all go to the proxy; without the flag Chrome connects directly")
+
+def set_policy(body):
+    """Install (body = text) or remove (None) the runner's Chrome policy, as docker/at-runner.sh does."""
+    shutil.rmtree(POLICY_DIR, ignore_errors=True)
+    if body is not None:
+        os.makedirs(POLICY_DIR)
+        with open(os.path.join(POLICY_DIR, "at-runner.json"), "w") as f:
+            f.write(body)
+
+
+# Test-only switch for Chrome's local-network-access checks, to show what the policy alone blocks.
+NO_LNA = ["--disable-features=LocalNetworkAccessChecks,PrivateNetworkAccessRespectPreflightResults,BlockInsecurePrivateNetworkRequests"]
+
+
+@case("q browser boundary (real Chrome via nodriver): from a public page, the runner's Chrome makes no direct loopback or link-local connection (img, fetch, iframe, WebSocket, redirect, navigation); without the policy and local-network checks it does")
 def _():
     script = write("boundary.py", BOUNDARY_JS)
     xvfb = subprocess.Popen(["Xvfb", ":97", "-screen", "0", "1280x800x24", "-nolisten", "tcp"],
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    policy = open(POLICY_SRC).read()
     try:
         time.sleep(1.5)
         results = {}
-        for name, bypass in (("runner", "1"), ("railway", "")):
-            env = dict(os.environ, DISPLAY=":97", SCRAPER_PROXY="http://127.0.0.1:3128", AT_RUNNER_BYPASS_LOOPBACK=bypass,
+        for name, body, extra in (("runner", policy, []), ("policy-only", policy, NO_LNA), ("control", None, NO_LNA)):
+            set_policy(body)
+            env = dict(os.environ, DISPLAY=":97", SCRAPER_PROXY="http://127.0.0.1:3128", BOUNDARY_EXTRA=json.dumps(extra),
                        TMPDIR=WORK, XDG_CACHE_HOME=WORK, XDG_CONFIG_HOME=WORK)
             res = subprocess.run([sys.executable, "-u", script], env=env, capture_output=True, text=True, timeout=90, cwd=WORK)
             last = [l for l in res.stdout.splitlines() if l.startswith("{")]
             check(last, f"{name}: no result: {res.stdout[-300:]} {res.stderr[-500:]}")
-            results[name] = json.loads(last[-1])
-        run = results["runner"]
-        check("--proxy-bypass-list=<-loopback>" in run["args"], f"runner args {run['args']}")
-        check(run["direct"] == [], f"runner: direct hits {run['direct']}")
-        joined = " ".join(run["proxy"])
-        for want in ("127.0.0.1:8081/img-ip", "localhost:8081/img-name", "169.254.1.1/img-ll", "127.0.0.1:8081/fetch-ip", "127.0.0.1:8081/redirected"):
-            check(want in joined, f"runner: {want} not seen by the proxy: {run['proxy']}")
-        rail = results["railway"]
-        check(any("/page" in h for h in rail["direct"]) and any("img-ip" in h for h in rail["direct"]),
-              f"control: no direct hits without the flag: {rail}")
-        print(f"  runner proxy saw: {[l for l in run['proxy'] if '8081' in l or '169.254' in l or 'example' in l]}", flush=True)
+            results[name] = json.loads(last[-1]) if last else {"direct": ["?"], "proxy": [], "args": []}
+            print(f"  {name}: direct {results[name]['direct']}", flush=True)
+        for name in ("runner", "policy-only", "control"):
+            check(any("test.example/page" in l for l in results[name]["proxy"]), f"{name}: page not loaded via the proxy")
+        check(not any("--proxy-bypass-list" in a for a in results["runner"]["args"]), f"runner args {results['runner']['args']}")
+        check(results["runner"]["direct"] == [], f"runner: direct hits {results['runner']['direct']}")
+        pol = " ".join(results["policy-only"]["direct"])
+        for blocked in ("/img-ip ", "/img-name", "/fetch-ip", "/frame", "/ws", "/redirected", "/nav"):
+            check(blocked not in pol, f"policy-only: {blocked.strip()} went direct: {results['policy-only']['direct']}")
+        ctl = " ".join(results["control"]["direct"])
+        for want in ("/img-ip ", "/img-name", "/nav"):
+            check(want in ctl, f"control: {want.strip()} not seen directly: {results['control']['direct']}")
     finally:
+        set_policy(None)
         xvfb.terminate()
         xvfb.wait()
-
 
 if __name__ == "__main__":
     only = sys.argv[1:]

@@ -37,15 +37,13 @@ describe("proxy_args.py", () => {
     expect(r.err).toBe("");
   });
 
-  test("NAS runner (AT_RUNNER_BYPASS_LOOPBACK=1): adds <-loopback> so loopback and link-local go through the proxy too", () => {
-    expect(run("http://127.0.0.1:3128", "1").args).toEqual([
-      "--proxy-server=http://127.0.0.1:3128",
-      "--webrtc-ip-handling-policy=disable_non_proxied_udp",
-      "--proxy-bypass-list=<-loopback>",
-    ]);
-    for (const b of ["0", "true", ""]) expect(run("http://127.0.0.1:3128", b).args).toHaveLength(2);
-    // no valid proxy: still no arguments at all
-    for (const v of [undefined, "", "http://10.0.0.5:3128"]) expect(run(v, "1").args).toEqual([]);
+  test("AT_RUNNER_BYPASS_LOOPBACK is gone: no <-loopback> flag (it got the Autotrader block page)", () => {
+    for (const b of ["1", "0", ""]) {
+      expect(run("http://127.0.0.1:3128", b).args).toEqual([
+        "--proxy-server=http://127.0.0.1:3128",
+        "--webrtc-ip-handling-policy=disable_non_proxied_udp",
+      ]);
+    }
   });
 
   test("anything else is ignored with one line", () => {
