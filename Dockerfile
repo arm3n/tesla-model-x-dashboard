@@ -14,6 +14,16 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && google-chrome --version
 
+# Tailscale (userspace mode, for the optional car-site proxy in docker/start.sh) and socat,
+# from Tailscale's signed apt repository for this Debian release
+RUN . /etc/os-release \
+ && curl -fsSL "https://pkgs.tailscale.com/stable/debian/${VERSION_CODENAME}.noarmor.gpg" -o /usr/share/keyrings/tailscale-archive-keyring.gpg \
+ && curl -fsSL "https://pkgs.tailscale.com/stable/debian/${VERSION_CODENAME}.tailscale-keyring.list" -o /etc/apt/sources.list.d/tailscale.list \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends tailscale socat \
+ && rm -rf /var/lib/apt/lists/* \
+ && tailscale version && socat -V | head -2
+
 # Node.js (runs the TypeScript runner natively; needs 22.18+), checked against its published SHA-256
 ARG NODE_VERSION=22.23.5
 ARG NODE_SHA256=cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8

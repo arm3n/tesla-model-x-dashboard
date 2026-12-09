@@ -168,9 +168,12 @@ The server listens on `127.0.0.1:3000` unless `HOST` or `PORT` says otherwise.
 
 1. refuses to start when `DASHBOARD_PASSWORD` is unset or empty, so a public server always has a login;
 2. starts the virtual display and waits up to 10 s for it;
-3. runs the server with `HOST=0.0.0.0` and the database at `/data/listings.db` (mount a volume at `/data`), and with `BROWSER_CONCURRENCY=1` unless the host sets it.
+3. if `TS_AUTHKEY` is set, joins a Tailscale network in userspace mode and relays `127.0.0.1:3128` to the proxy node `nas-car-proxy`, then sets `SCRAPER_PROXY=http://127.0.0.1:3128` (see below); any failure there is logged in one line and the server starts without the proxy;
+4. runs the server with `HOST=0.0.0.0` and the database at `/data/listings.db` (mount a volume at `/data`), and with `BROWSER_CONCURRENCY=1` unless the host sets it.
 
 Set `DASHBOARD_PASSWORD` (and the API keys you use) as the host's variables, never in the image. `BROWSER_CONCURRENCY` limits how many browser (Chrome) sources (Tesla, Autotrader, Edmunds, Cars.com) run at once; the others are not limited. Unset, as at home, there is no limit. With a limit, a refresh takes longer (up to about 25 minutes if every browser source runs to its timeout), and the page follows a job for up to 60 minutes after its live progress stream drops. `.dockerignore` keeps `data/` and `.env` out of the build.
+
+Car-site proxy (optional): car sites may refuse a cloud server's address, so the browser sources can send Chrome's traffic through a home proxy instead. Set `TS_AUTHKEY` to a Tailscale auth key (tagged, ephemeral, reusable) for a tailnet whose policy lets this server reach only the proxy's port 3128. `start.sh` writes the key to a private temporary file for `tailscale up`, deletes it, and removes `TS_AUTHKEY` from the environment before any other process starts, so neither the server nor Chrome sees it. With `SCRAPER_PROXY` set, `scripts/proxy_args.py` gives each Chrome launch `--proxy-server` and a WebRTC rule that blocks UDP outside the proxy; host names are then resolved at the proxy. Without `TS_AUTHKEY` (and at home) nothing changes. `tests/start-sh-proxy.stub.sh` tests this part of `start.sh` offline with stub programs; it needs Linux and root, so run it in a throwaway container.
 
 The container runs as root, so nodriver turns Chrome's sandbox off. The consequence: a browser exploit on a dealer page that a scraper visits could reach the service's API keys and the shared favorites and edits. This is accepted for a small private dashboard; don't reuse those API keys anywhere that matters more.
 
